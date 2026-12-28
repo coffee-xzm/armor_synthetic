@@ -306,6 +306,82 @@ def prepare_seeds(args):
     print(f"[prepare_3d_seeds] Prepared {len(items)} frames -> {out_dir / 'seeds_manifest.json'}")
 
 
+def _motion_blur_kernel(length: int, angle_deg: float) -> np.ndarray:
+    """生成 2D 方向性线性运动模糊核。"""
+    k = max(3, int(length) | 1)
+    kernel = np.zeros((k, k), dtype=np.float32)
+    kernel[k // 2, :] = 1.0
+    M = cv2.getRotationMatrix2D((k / 2.0 - 0.5, k / 2.0 - 0.5), angle_deg, 1.0)
+    kernel = cv2.warpAffine(kernel, M, (k, k), flags=cv2.INTER_LINEAR)
+    s = float(kernel.sum())
+    return kernel / s if s > 1e-6 else kernel
+
+
+def _degrade_fg_v3(
+    fg_bgr: np.ndarray,
+    alpha: np.ndarray,
+    armor_diag: float,
+    base_sigma: float,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """v3 强化模糊与低清退化：方向性运动拖影 + 散焦模糊 + 低清下采样回放。"""
+    h, w = fg_bgr.shape[:2]
+
+    # A. 低清缩放退化 (40% 概率：先缩小再放大，抹平 CG 过锐高频)
+    if rng.random() < 0.40:
+        scale = float(rng.uniform(0.38, 0.78))
+        sw = max(16, int(round(w * scale)))
+        sh = max(16, int(round(h * scale)))
+        fg_bgr = cv2.resize(fg_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+        fg_bgr = cv2.resize(fg_bgr, (w, h), interpolation=cv2.INTER_LINEAR)
+        alpha = cv2.resize(alpha, (sw, sh), interpolation=cv2.INTER_AREA)
+        alpha = cv2.resize(alpha, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    # B. 方向性 2D 运动模糊 (50% 概率：模拟云台横扫/小陀螺拖影)
+    if rng.random() < 0.50:
+        max_len = int(np.clip(armor_diag * 0.14, 3, 13))
+        if max_len >= 3:
+            klen = int(rng.integers(3, max_len + 1))
+            # 70% 偏水平甩动 (±28°)，30% 任意方向
+            if rng.random() < 0.70:
+                ang = float(rng.uniform(-28.0, 28.0))
+            else:
+                ang = float(rng.uniform(0.0, 180.0))
+            kern = _motion_blur_kernel(klen, ang)
+            fg_bgr = cv2.filter2D(fg_bgr, -1, kern, borderType=cv2.BORDER_REPLICATE)
+            alpha = cv2.filter2D(alpha, -1, kern, borderType=cv2.BORDER_REPLICATE)
+
+    # C. 光学散焦 / 镜头 PSF 模糊 (总是施加基础 PSF，40% 概率叠加更强散焦)
+    sigma = base_sigma * float(rng.uniform(0.95, 1.55))
+    if rng.random() < 0.40:
+        extra = float(np.clip(armor_diag * rng.uniform(0.015, 0.042), 0.7, 2.8))
+        sigma = math.hypot(sigma, extra)
+    if sigma > 0.2:
+        fg_bgr = cv2.GaussianBlur(fg_bgr, (0, 0), sigmaX=sigma)
+        alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=max(sigma * 0.85, 0.55))
+
+    return fg_bgr, np.clip(alpha, 0.0, 1.0)
+
+
+def post_composite_degrade_v3(
+    comp_bgr: np.ndarray,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, int]:
+    """贴合后的整图联合退化：统一前景与背景的微噪声、轻微全图抖动与 JPEG 压缩块感。"""
+    out = comp_bgr.astype(np.float32)
+    # 1. 18% 概率叠加轻微整图光学柔化，统一前景与背景的锐度上限
+    if rng.random() < 0.18:
+        s = float(rng.uniform(0.45, 1.10))
+        out = cv2.GaussianBlur(out, (0, 0), sigmaX=s)
+    # 2. 统一传感器微粒噪点（极轻，避免破坏原图质量，同时消除贴片边界颗粒度差异）
+    g_std = float(rng.uniform(0.8, 2.8))
+    out = out + rng.normal(0.0, g_std, size=out.shape).astype(np.float32)
+    out_u8 = np.clip(out, 0.0, 255.0).astype(np.uint8)
+    # 3. 中低码率 JPEG 质量采样 (48-88)，让前景与背景共享一致的压缩伪影
+    jpeg_q = int(rng.integers(48, 89))
+    return out_u8, jpeg_q
+
+
 def composite_single_frame(
     bg_bgr: np.ndarray,
     fg_rgba: np.ndarray,
@@ -313,6 +389,7 @@ def composite_single_frame(
     target_color: int,
     rng: np.random.Generator,
     gt_kpts_norm: list | None = None,
+    degrade_v3: bool = False,
 ) -> np.ndarray:
     """将 Blender 透明背景 RGBA 渲染图经相机 ISP 随机化（白平衡/黑电平/HDR白芯Bloom/色散/PSF/噪声）合成到背景帧。"""
     h, w = bg_bgr.shape[:2]
@@ -350,11 +427,12 @@ def composite_single_frame(
     shadow_w = np.exp(-np.clip(fg_gray, 0.0, 255.0) / 48.0)[..., None]
     fg_bgr = fg_bgr + bl_eff[None, None, :] * shadow_w
 
+    ys, xs = np.where(mask)
+    armor_diag = max(math.hypot(float(xs.max() - xs.min()), float(ys.max() - ys.min())), 16.0)
+
     # 4. HDR 过曝灯条白芯 + 带真实色相的物理 Additive Bloom (熄灭状态跳过；限定在左右灯条附近避免贴纸反光误触发)
     bloom = np.zeros((h, w, 3), dtype=np.float32)
     if not is_off:
-        ys, xs = np.where(mask)
-        armor_diag = max(math.hypot(float(xs.max() - xs.min()), float(ys.max() - ys.min())), 16.0)
 
         # 基于左右灯条线段构建空间掩码，防止中间贴纸轻微反光被误加灯条光晕
         led_spatial_mask = np.ones((h, w), dtype=np.float32)
@@ -395,11 +473,14 @@ def composite_single_frame(
         fg_bgr[:, :, 2] = cv2.warpAffine(fg_bgr[:, :, 2], M_r, (w, h), borderMode=cv2.BORDER_REPLICATE)
         fg_bgr[:, :, 0] = cv2.warpAffine(fg_bgr[:, :, 0], M_b, (w, h), borderMode=cv2.BORDER_REPLICATE)
 
-    # 6. 镜头 PSF 模糊与边缘柔和羽化 (避免 CG 锯齿和过锐高频)
-    blur_sigma = float(optical["blur_sigma"]) * float(rng.uniform(0.85, 1.30))
-    if blur_sigma > 0.15:
-        fg_bgr = cv2.GaussianBlur(fg_bgr, (0, 0), sigmaX=blur_sigma)
-        alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=max(blur_sigma * 0.75, 0.45))
+    # 6. 镜头 PSF 模糊与边缘柔和羽化 (v3 启用方向性运动模糊 + 散焦 + 低清缩放退化)
+    if degrade_v3:
+        fg_bgr, alpha = _degrade_fg_v3(fg_bgr, alpha, armor_diag, float(optical["blur_sigma"]), rng)
+    else:
+        blur_sigma = float(optical["blur_sigma"]) * float(rng.uniform(0.85, 1.30))
+        if blur_sigma > 0.15:
+            fg_bgr = cv2.GaussianBlur(fg_bgr, (0, 0), sigmaX=blur_sigma)
+            alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=max(blur_sigma * 0.75, 0.45))
 
     # 7. 前景注入与真实背景同方差的传感器亮度+色度噪声
     noise_std = np.asarray(optical["noise_std_bgr"], dtype=np.float32) * float(rng.uniform(0.85, 1.25))
@@ -407,9 +488,21 @@ def composite_single_frame(
     chroma_noise = rng.normal(0.0, 1.0, size=(h, w, 3)).astype(np.float32) * noise_std[None, None, :] * 0.75
     fg_bgr = np.clip(fg_bgr + luma_noise + chroma_noise, 0.0, 255.0)
 
-    # 8. Alpha 混合 + Additive Bloom 叠加
+    # 8. Alpha 混合 + Contact Shadow (AO) + 边缘色彩溢出 + Additive Bloom
+    bg_f = bg_bgr.astype(np.float32)
+    if degrade_v3:
+        # 8a. 装甲板外圈轻微接触阴影 (Contact Shadow / AO)，让板子“嵌进”底盘而非浮在表面
+        ao_sigma = float(np.clip(armor_diag * rng.uniform(0.035, 0.085), 1.5, 9.0))
+        ao_halo = np.clip(cv2.GaussianBlur(alpha, (0, 0), sigmaX=ao_sigma) - alpha, 0.0, 1.0)
+        ao_strength = float(rng.uniform(0.12, 0.30))
+        bg_f = bg_f * (1.0 - ao_halo[..., None] * ao_strength)
+        # 8b. 外边缘 1-2px 轻微吸收周边背景色 (Color Spill)，消除硬切边感
+        edge_band = np.clip(alpha * (1.0 - alpha) * 4.0, 0.0, 1.0)[..., None]
+        bg_soft = cv2.GaussianBlur(bg_f, (0, 0), sigmaX=max(1.2, armor_diag * 0.02))
+        fg_bgr = fg_bgr * (1.0 - 0.35 * edge_band) + bg_soft * (0.35 * edge_band)
+
     a3 = np.clip(alpha, 0.0, 1.0)[..., None]
-    comp = bg_bgr.astype(np.float32) * (1.0 - a3) + fg_bgr * a3 + bloom
+    comp = bg_f * (1.0 - a3) + fg_bgr * a3 + bloom
     return np.clip(comp, 0.0, 255.0).astype(np.uint8)
 
 

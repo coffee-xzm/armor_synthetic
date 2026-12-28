@@ -217,14 +217,14 @@ def randomize_materials(handles: dict, rng: random.Random):
     if "sticker" in handles:
         h = handles["sticker"]
         bsdf2 = h["bsdf"]
-        # 贴纸保留轻微真实反光，不过度镜面化
-        bsdf2.inputs["Roughness"].default_value = rng.uniform(0.28, 0.72)
-        bsdf2.inputs["Specular IOR Level"].default_value = rng.uniform(0.25, 0.65)
-        bsdf2.inputs["Coat Weight"].default_value = rng.uniform(0.04, 0.28)
-        h["bc"].inputs["Bright"].default_value = rng.uniform(-0.08, 0.14)
-        h["bc"].inputs["Contrast"].default_value = rng.uniform(-0.10, 0.18)
+        # 抑制贴纸正面镜面过曝（提高 Roughness 下限，压低 Specular 与 Coat）
+        bsdf2.inputs["Roughness"].default_value = rng.uniform(0.45, 0.85)
+        bsdf2.inputs["Specular IOR Level"].default_value = rng.uniform(0.12, 0.42)
+        bsdf2.inputs["Coat Weight"].default_value = rng.uniform(0.0, 0.10)
+        h["bc"].inputs["Bright"].default_value = rng.uniform(-0.10, 0.08)
+        h["bc"].inputs["Contrast"].default_value = rng.uniform(-0.12, 0.14)
         h["dirt_noise"].inputs["Scale"].default_value = rng.uniform(15.0, 65.0)
-        h["dirt_ramp"].inputs["To Max"].default_value = rng.uniform(0.0, 0.22)
+        h["dirt_ramp"].inputs["To Max"].default_value = rng.uniform(0.0, 0.25)
         dirt_v = rng.uniform(0.015, 0.10)
         h["mix_dirt"].inputs["B"].default_value = (dirt_v, dirt_v * 0.96, dirt_v * 0.90, 1.0)
 

@@ -171,8 +171,15 @@ def prepare(args):
     }
     rng.shuffle(non_val_items)
 
-    # 扫描最多 2,200 帧找高质量小装甲板供体（速度极快，只读必要图像）
-    for img_p, all_objs in non_val_items[:2200]:
+    # 扫描小装甲板供体（n_backfill 很小时仅扫前部用于快速预览，大批量时扫全量非验证集池）
+    if args.max_scan > 0:
+        scan_limit = min(args.max_scan, len(non_val_items))
+    elif args.n_backfill <= 50:
+        scan_limit = min(max(200, args.n_backfill * 12), len(non_val_items))
+    else:
+        scan_limit = len(non_val_items)
+
+    for img_p, all_objs in non_val_items[:scan_limit]:
         if any(c in ("B1", "R1") for c, _, _ in all_objs):
             continue
         im = cv2.imread(str(img_p))
@@ -241,6 +248,17 @@ def prepare(args):
             used_stems.add(entry[0].stem)
             selected_bf.append(entry)
             taken += 1
+
+    # 若配额后仍未满 n_bf，从全部桶中补齐剩余唯一帧
+    if len(selected_bf) < n_bf:
+        for bname in ("small_diag", "yaw_45_plus", "yaw_30_45", "yaw_15_30", "yaw_0_15"):
+            for entry in donor_buckets[bname]:
+                if len(selected_bf) >= n_bf:
+                    break
+                if entry[0].stem in used_stems:
+                    continue
+                used_stems.add(entry[0].stem)
+                selected_bf.append(entry)
 
     manifest_items = []
     stats_veh = {k: 0 for k in (0, 2, 3, 4, 5, 6)}
@@ -515,7 +533,7 @@ def composite(args):
     bf3d_work = exp_v2 / "bf3d_work"
     render_meta = json.loads((bf3d_work / "render_meta.json").read_text())
 
-    ds = exp_v2 / "ds_pure_synth_v2_1500"
+    ds = exp_v2 / args.ds_name
     if ds.exists():
         shutil.rmtree(ds)
     for sub in ("images/train", "labels/train", "images/val", "labels/val"):
@@ -530,6 +548,7 @@ def composite(args):
             os.link(lbl_p, ds / "labels/val" / lbl_p.name)
 
     data_yaml = (v1_ds / "data.yaml").read_text().replace(str(v1_ds.resolve()), str(ds.resolve()))
+    data_yaml = data_yaml.replace("flip_idx:\n- 1\n- 0\n- 3\n- 2", "flip_idx:\n- 3\n- 2\n- 1\n- 0")
     (ds / "data.yaml").write_text(data_yaml)
 
     synth_dir = bf3d_work / "composited_all"
@@ -537,6 +556,9 @@ def composite(args):
     rng = np.random.default_rng(args.seed)
 
     preview_tiles = []
+    zoom_tiles = []
+    total_items = len(render_meta["items"])
+    preview_stride = max(1, total_items // 9)
     count = 0
     for item in render_meta["items"]:
         bg = cv2.imread(item["erased_bg"])
@@ -555,6 +577,7 @@ def composite(args):
                 armor["target_color"],
                 rng,
                 gt_kpts_norm=armor.get("gt_kpts_norm"),
+                degrade_v3=args.degrade_v3,
             )
             kpts = np.clip(np.array(armor["gt_kpts_norm"], dtype=np.float64), 0.0, 1.0)
             tveh = int(armor.get("target_vehicle", 3))
@@ -563,28 +586,49 @@ def composite(args):
         if not ulm_objs:
             continue
 
-        out_stem = f"v2_{item['id']}"
+        if args.degrade_v3:
+            comp, jpeg_q = s3d.post_composite_degrade_v3(comp, rng)
+        else:
+            jpeg_q = int(rng.integers(85, 96))
+
+        out_stem = f"v3_{item['id']}" if args.degrade_v3 else f"v2_{item['id']}"
         img_out = synth_dir / f"{out_stem}.jpg"
-        cv2.imwrite(str(img_out), comp, [int(cv2.IMWRITE_JPEG_QUALITY), int(rng.integers(85, 96))])
+        cv2.imwrite(str(img_out), comp, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_q])
         os.link(img_out, ds / "images/train" / f"{out_stem}.jpg")
         (ds / "labels/train" / f"{out_stem}.txt").write_text(zse.format_ulm_lines(ulm_objs))
 
-        if len(preview_tiles) < 9 and (count % 140 == 0):
+        if len(preview_tiles) < 9 and (count % preview_stride == 0):
             vis = cv2.resize(comp, (480, 360))
-            lbl_str = f"{item['id']} n={len(ulm_objs)} v={[o[1] for o in ulm_objs]}"
-            cv2.putText(vis, lbl_str, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+            lbl_str = f"{item['id']} n={len(ulm_objs)} v={[o[1] for o in ulm_objs]} q={jpeg_q}"
+            cv2.putText(vis, lbl_str, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 255, 0), 2)
             preview_tiles.append(vis)
+
+            # 同步保存装甲板局部放大图，方便肉眼验收模糊与去贴片感
+            h, w = comp.shape[:2]
+            k0 = ulm_objs[0][3] * np.array([w, h])
+            cx, cy = float(k0[:, 0].mean()), float(k0[:, 1].mean())
+            span = max(float(k0[:, 0].max() - k0[:, 0].min()), float(k0[:, 1].max() - k0[:, 1].min()), 32.0) * 2.8
+            x0, y0 = max(0, int(cx - span * 0.5)), max(0, int(cy - span * 0.5))
+            x1, y1 = min(w, int(cx + span * 0.5)), min(h, int(cy + span * 0.5))
+            crop = cv2.resize(comp[y0:y1, x0:x1], (360, 360), interpolation=cv2.INTER_LINEAR)
+            cv2.putText(crop, f"{item['id']} q={jpeg_q}", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+            zoom_tiles.append(crop)
 
         count += 1
         if count % 300 == 0:
-            print(f"[composite_v2] Progress {count}/{len(render_meta['items'])}")
+            print(f"[composite] Progress {count}/{total_items}")
 
     if len(preview_tiles) >= 9:
+        grid_name = "v3_preview_grid.jpg" if args.degrade_v3 else "v2_preview_grid.jpg"
         grid = np.vstack([np.hstack(preview_tiles[i : i + 3]) for i in range(0, 9, 3)])
-        cv2.imwrite(str(exp_v2 / "v2_preview_grid.jpg"), grid)
-        print(f"[composite_v2] Saved preview grid -> {exp_v2 / 'v2_preview_grid.jpg'}")
+        cv2.imwrite(str(exp_v2 / grid_name), grid)
+        print(f"[composite] Saved preview grid -> {exp_v2 / grid_name}")
+        zname = "v3_preview_zoom.jpg" if args.degrade_v3 else "v2_preview_zoom.jpg"
+        zgrid = np.vstack([np.hstack(zoom_tiles[i : i + 3]) for i in range(0, 9, 3)])
+        cv2.imwrite(str(exp_v2 / zname), zgrid)
+        print(f"[composite] Saved zoom grid -> {exp_v2 / zname}")
 
-    print(f"[composite_v2] Done! {count} 100%-synthetic train images -> {ds}")
+    print(f"[composite] Done! {count} 100%-synthetic train images -> {ds}")
 
 
 def run_diagnostic(model, val_img_dir: Path, val_lbl_dir: Path, imgsz: int = 640) -> dict:
@@ -708,7 +752,7 @@ def train(args):
 
     YOLO, DualPoseTrainer, DualPoseValidator = zse.load_ultralytics_ulm()
     exp_v2 = Path(args.exp_root).resolve()
-    ds = exp_v2 / "ds_pure_synth_v2_1500"
+    ds = exp_v2 / args.ds_name
     model_cfg = str((ROOT / args.model).resolve())
     run_name = args.run_name
 
@@ -796,15 +840,19 @@ def main():
     p_prep.add_argument("--exp-root", type=str, default=str(EXP_V2))
     p_prep.add_argument("--n-backfill", type=int, default=500)
     p_prep.add_argument("--n-free", type=int, default=1000)
+    p_prep.add_argument("--max-scan", type=int, default=0)
     p_prep.add_argument("--off-prob", type=float, default=0.10)
     p_prep.add_argument("--seed", type=int, default=42)
 
     p_comp = sub.add_parser("composite")
     p_comp.add_argument("--exp-root", type=str, default=str(EXP_V2))
+    p_comp.add_argument("--ds-name", type=str, default="ds_pure_synth_v2_1500")
+    p_comp.add_argument("--degrade-v3", action="store_true")
     p_comp.add_argument("--seed", type=int, default=42)
 
     p_tr = sub.add_parser("train")
     p_tr.add_argument("--exp-root", type=str, default=str(EXP_V2))
+    p_tr.add_argument("--ds-name", type=str, default="ds_pure_synth_v2_1500")
     p_tr.add_argument(
         "--model",
         type=str,

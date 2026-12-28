@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""在 Blender 5.2 Cycles GPU 中按物理种子 + 域随机化 (多光源/PBR污损/3D运动模糊/景深/局部遮挡) 渲染透明背景 3D 装甲板。
+
+用法:
+  /home/coffee/blender-5.2.2-linux-x64/blender --background blender/armor_A_B1_red.blend \
+      --python tools/blender_render_3d_backfill.py -- --manifest tmp/backfill_3d_check/seeds_manifest.json --samples 24
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import sys
+from pathlib import Path
+
+import bpy
+from bpy_extras.object_utils import world_to_camera_view
+from mathutils import Euler, Matrix, Vector
+
+
+def parse_args():
+    argv = sys.argv
+    argv = argv[argv.index("--") + 1 :] if "--" in argv else []
+    p = argparse.ArgumentParser()
+    p.add_argument("--manifest", type=str, required=True)
+    p.add_argument("--samples", type=int, default=24)
+    p.add_argument("--seed", type=int, default=42)
+    return p.parse_args(argv)
+
+
+def setup_gpu(scene):
+    scene.render.engine = "CYCLES"
+    scene.cycles.use_denoising = True
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    for backend in ("OPTIX", "CUDA"):
+        prefs.compute_device_type = backend
+        prefs.get_devices()
+        found = False
+        for d in prefs.devices:
+            if d.type == backend:
+                d.use = True
+                found = True
+            else:
+                d.use = False
+        if found:
+            scene.cycles.device = "GPU"
+            print(f"[blender_render_3d] Using Cycles {backend} GPU")
+            return
+    scene.cycles.device = "CPU"
+
+
+def kelvin_to_rgb(kelvin: float) -> tuple[float, float, float]:
+    """近似将色温 (2500K-10000K) 转为线性 RGB。"""
+    temp = max(1000.0, min(kelvin, 40000.0)) / 100.0
+    if temp <= 66.0:
+        r = 255.0
+        g = 99.4708025861 * math.log(max(temp, 1.0)) - 161.1195681661
+        b = 0.0 if temp <= 19.0 else 138.5177312231 * math.log(temp - 10.0) - 305.0447927307
+    else:
+        r = 329.698727446 * ((temp - 60.0) ** -0.1332047592)
+        g = 288.1221695283 * ((temp - 60.0) ** -0.0755148492)
+        b = 255.0
+    srgb = [max(0.0, min(255.0, c)) / 255.0 for c in (r, g, b)]
+    return tuple(c ** 2.2 for c in srgb)
+
+
+def get_diffuser_3d_corners(part_obj) -> tuple[list[Vector], Vector]:
+    """提取 Part 局部坐标系下外灯罩 (material_index=1) 前表面 4 角点 (lt, lb, rb, rt) 与中心。"""
+    mesh = part_obj.data
+    mid_y = 0.045
+    left_v, right_v = [], []
+    for poly in mesh.polygons:
+        if poly.material_index == 1:
+            for vi in poly.vertices:
+                co = mesh.vertices[vi].co
+                (left_v if co.y < mid_y else right_v).append(co)
+    x_front = max(v.x for v in left_v + right_v)
+    ly = (min(v.y for v in left_v) + max(v.y for v in left_v)) * 0.5
+    ry = (min(v.y for v in right_v) + max(v.y for v in right_v)) * 0.5
+    z_min = min(v.z for v in left_v + right_v)
+    z_max = max(v.z for v in left_v + right_v)
+
+    corners = [
+        Vector((x_front, ly, z_max)),  # lt
+        Vector((x_front, ly, z_min)),  # lb
+        Vector((x_front, ry, z_min)),  # rb
+        Vector((x_front, ry, z_max)),  # rt
+    ]
+    center = Vector((x_front, (ly + ry) * 0.5, (z_min + z_max) * 0.5))
+    return corners, center
+
+
+def build_part_to_armor_matrix(center_p: Vector) -> Matrix:
+    """Part 局部系 (+X 前, +Y 右, +Z 上) -> Armor PnP 系 (+X 右, +Y 下, +Z 背面)。"""
+    R_p2a = Matrix(
+        (
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, -1.0, 0.0),
+            (-1.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+    )
+    T_shift = Matrix.Translation(-center_p)
+    return R_p2a @ T_shift
+
+
+def setup_dr_materials(part_obj) -> dict:
+    """为装甲板各材质挂载可复用的程序化污损/微纹理节点，返回可控节点句柄。"""
+    handles = {}
+
+    # Slot 0: 主体 | 哑光黑 (增加程序化噪点粗糙度扰动 + 轻微凹凸弹丸划痕)
+    if len(part_obj.material_slots) > 0 and part_obj.material_slots[0].material:
+        mat0 = part_obj.material_slots[0].material
+        nt = mat0.node_tree
+        bsdf0 = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf0 is not None:
+            tex_coord = nt.nodes.new("ShaderNodeTexCoord")
+            noise = nt.nodes.new("ShaderNodeTexNoise")
+            noise.inputs["Scale"].default_value = 45.0
+            noise.inputs["Detail"].default_value = 6.0
+            map_r = nt.nodes.new("ShaderNodeMapRange")
+            map_r.inputs["To Min"].default_value = 0.55
+            map_r.inputs["To Max"].default_value = 0.85
+            bump = nt.nodes.new("ShaderNodeBump")
+            bump.inputs["Strength"].default_value = 0.03
+            bump.inputs["Distance"].default_value = 0.002
+
+            nt.links.new(tex_coord.outputs["Object"], noise.inputs["Vector"])
+            nt.links.new(noise.outputs["Fac"], map_r.inputs["Value"])
+            nt.links.new(map_r.outputs["Result"], bsdf0.inputs["Roughness"])
+            nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
+            nt.links.new(bump.outputs["Normal"], bsdf0.inputs["Normal"])
+            handles["body"] = {"bsdf": bsdf0, "noise": noise, "map_r": map_r, "bump": bump}
+
+    # Slot 1: 灯罩 | 磨砂透光塑料
+    if len(part_obj.material_slots) > 1 and part_obj.material_slots[1].material:
+        mat1 = part_obj.material_slots[1].material
+        bsdf1 = next((n for n in mat1.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf1 is not None:
+            handles["diffuser"] = {"bsdf": bsdf1}
+
+    # Slot 2: A_B1 | 半光塑料贴纸 (在图像纹理与 Principled BSDF 之间插入亮暗/污损混合节点)
+    if len(part_obj.material_slots) > 2 and part_obj.material_slots[2].material:
+        mat2 = part_obj.material_slots[2].material
+        nt = mat2.node_tree
+        tex_img = next((n for n in nt.nodes if n.type == "TEX_IMAGE"), None)
+        bsdf_sticker = next(
+            (n for n in nt.nodes if n.type == "BSDF_PRINCIPLED" and n.inputs["Base Color"].is_linked),
+            None,
+        )
+        if tex_img is not None and bsdf_sticker is not None:
+            bc = nt.nodes.new("ShaderNodeBrightContrast")
+            mix_dirt = nt.nodes.new("ShaderNodeMix")
+            mix_dirt.data_type = "RGBA"
+            mix_dirt.blend_type = "MIX"
+            tex_coord = nt.nodes.new("ShaderNodeTexCoord")
+            dirt_noise = nt.nodes.new("ShaderNodeTexNoise")
+            dirt_noise.inputs["Scale"].default_value = 28.0
+            dirt_noise.inputs["Detail"].default_value = 8.0
+            dirt_ramp = nt.nodes.new("ShaderNodeMapRange")
+            dirt_ramp.inputs["From Min"].default_value = 0.55
+            dirt_ramp.inputs["From Max"].default_value = 0.82
+            dirt_ramp.inputs["To Min"].default_value = 0.0
+            dirt_ramp.inputs["To Max"].default_value = 0.15
+            dirt_ramp.clamp = True
+
+            # 断开原连接并串入 BrightContrast + Dirt Mix
+            for link in list(bsdf_sticker.inputs["Base Color"].links):
+                nt.links.remove(link)
+            nt.links.new(tex_img.outputs["Color"], bc.inputs["Color"])
+            nt.links.new(tex_coord.outputs["Object"], dirt_noise.inputs["Vector"])
+            nt.links.new(dirt_noise.outputs["Fac"], dirt_ramp.inputs["Value"])
+            nt.links.new(dirt_ramp.outputs["Result"], mix_dirt.inputs["Factor"])
+            nt.links.new(bc.outputs["Color"], mix_dirt.inputs["A"])
+            mix_dirt.inputs["B"].default_value = (0.04, 0.04, 0.04, 1.0)
+            nt.links.new(mix_dirt.outputs["Result"], bsdf_sticker.inputs["Base Color"])
+            handles["sticker"] = {
+                "tex_img": tex_img,
+                "bsdf": bsdf_sticker,
+                "bc": bc,
+                "dirt_noise": dirt_noise,
+                "dirt_ramp": dirt_ramp,
+                "mix_dirt": mix_dirt,
+            }
+
+    return handles
+
+
+def randomize_materials(handles: dict, rng: random.Random):
+    """每帧随机扰动主体黑板、灯罩磨砂和数字贴纸的 PBR 材质与污损参数。"""
+    if "body" in handles:
+        h = handles["body"]
+        val = rng.uniform(0.005, 0.036)
+        h["bsdf"].inputs["Base Color"].default_value = (
+            val * rng.uniform(0.9, 1.1),
+            val * rng.uniform(0.9, 1.1),
+            val * rng.uniform(0.95, 1.18),
+            1.0,
+        )
+        r_min = rng.uniform(0.28, 0.65)
+        r_max = min(0.96, r_min + rng.uniform(0.12, 0.32))
+        h["map_r"].inputs["To Min"].default_value = r_min
+        h["map_r"].inputs["To Max"].default_value = r_max
+        h["noise"].inputs["Scale"].default_value = rng.uniform(18.0, 90.0)
+        h["bsdf"].inputs["Specular IOR Level"].default_value = rng.uniform(0.20, 0.85)
+        h["bsdf"].inputs["Coat Weight"].default_value = rng.uniform(0.0, 0.32)
+        h["bump"].inputs["Strength"].default_value = rng.uniform(0.0, 0.07)
+
+    if "diffuser" in handles:
+        bsdf1 = handles["diffuser"]["bsdf"]
+        bsdf1.inputs["Roughness"].default_value = rng.uniform(0.12, 0.55)
+        bsdf1.inputs["Specular IOR Level"].default_value = rng.uniform(0.28, 0.85)
+        bsdf1.inputs["Coat Weight"].default_value = rng.uniform(0.0, 0.40)
+
+    if "sticker" in handles:
+        h = handles["sticker"]
+        bsdf2 = h["bsdf"]
+        # 贴纸保留轻微真实反光，不过度镜面化
+        bsdf2.inputs["Roughness"].default_value = rng.uniform(0.28, 0.72)
+        bsdf2.inputs["Specular IOR Level"].default_value = rng.uniform(0.25, 0.65)
+        bsdf2.inputs["Coat Weight"].default_value = rng.uniform(0.04, 0.28)
+        h["bc"].inputs["Bright"].default_value = rng.uniform(-0.08, 0.14)
+        h["bc"].inputs["Contrast"].default_value = rng.uniform(-0.10, 0.18)
+        h["dirt_noise"].inputs["Scale"].default_value = rng.uniform(15.0, 65.0)
+        h["dirt_ramp"].inputs["To Max"].default_value = rng.uniform(0.0, 0.22)
+        dirt_v = rng.uniform(0.015, 0.10)
+        h["mix_dirt"].inputs["B"].default_value = (dirt_v, dirt_v * 0.96, dirt_v * 0.90, 1.0)
+
+
+def create_dr_area_lights(scene, count: int = 3) -> list:
+    """创建可复用的球壳随机面光池。"""
+    lights = []
+    for i in range(count):
+        ldata = bpy.data.lights.new(name=f"DR_Area_{i}", type="AREA")
+        ldata.shape = "RECTANGLE"
+        lobj = bpy.data.objects.new(name=f"DR_Area_{i}", object_data=ldata)
+        scene.collection.objects.link(lobj)
+        lights.append(lobj)
+    return lights
+
+
+def create_dr_occluders(scene):
+    """创建可复用的 3D 局部遮挡物：暗色哑光枪管/支架 + 荧光绿 RM 弹丸 (17mm/42mm)。"""
+    # 1. 暗色哑光枪管/车体边缘
+    bpy.ops.mesh.primitive_cylinder_add(vertices=16, radius=0.011, depth=0.13, location=(0.0, 0.0, 10.0))
+    bar = bpy.context.active_object
+    bar.name = "DR_Occluder"
+    mat_bar = bpy.data.materials.new(name="DR_Occluder_Mat")
+    bsdf_bar = next(n for n in mat_bar.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    bsdf_bar.inputs["Base Color"].default_value = (0.012, 0.012, 0.015, 1.0)
+    bsdf_bar.inputs["Roughness"].default_value = 0.72
+    bsdf_bar.inputs["Metallic"].default_value = 0.10
+    bar.data.materials.append(mat_bar)
+    bar.hide_render = True
+
+    # 2. 荧光绿 RM 弹丸球体 (基准半径 1.0，渲染时按 17mm r=0.0085m 或 42mm r=0.021m 缩放)
+    mat_pellet = bpy.data.materials.new(name="DR_Pellet_Green_Mat")
+    bsdf_pellet = next(n for n in mat_pellet.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    bsdf_pellet.inputs["Base Color"].default_value = (0.18, 0.95, 0.06, 1.0)
+    bsdf_pellet.inputs["Roughness"].default_value = 0.38
+    bsdf_pellet.inputs["Metallic"].default_value = 0.0
+    if "Emission Color" in bsdf_pellet.inputs:
+        bsdf_pellet.inputs["Emission Color"].default_value = (0.22, 1.0, 0.08, 1.0)
+    if "Emission Strength" in bsdf_pellet.inputs:
+        bsdf_pellet.inputs["Emission Strength"].default_value = 0.6
+
+    pellets = []
+    for i in range(2):
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=10, radius=1.0, location=(0.0, 0.0, 10.0))
+        sp = bpy.context.active_object
+        sp.name = f"DR_Pellet_{i}"
+        sp.data.materials.append(mat_pellet)
+        sp.hide_render = True
+        pellets.append(sp)
+
+    return {"bar": bar, "bar_bsdf": bsdf_bar, "pellets": pellets, "pellet_bsdf": bsdf_pellet}
+
+
+def configure_motion_blur_keyframes(
+    scene,
+    part_obj,
+    base_matrix: Matrix,
+    center_p: Vector,
+    rng: random.Random,
+) -> dict:
+    """按物理曝光时间 (0.5-3.0ms) 与平移 (0-4m/s) + 自转 (0-20rad/s) 叠加生成 3 帧线性关键帧。"""
+    # 曝光时间: 0.5ms ~ 3.0ms
+    t_exp = rng.uniform(0.0005, 0.0030)
+    # 平移速度: 0 ~ 4.0 m/s (以水平移动为主，附带少量竖直/前后分量)
+    v_mag = rng.uniform(0.0, 4.0)
+    vx_dir = rng.uniform(-1.0, 1.0)
+    vy_dir = rng.uniform(-0.35, 0.35)
+    vz_dir = rng.uniform(-0.35, 0.35)
+    v_dir = Vector((vx_dir, vy_dir, vz_dir))
+    v_dir = v_dir.normalized() if v_dir.length > 1e-6 else Vector((1.0, 0.0, 0.0))
+    delta_trans = v_dir * (v_mag * t_exp)
+
+    # 自转角速度: 0 ~ 20.0 rad/s (绕机器人底盘中心竖直轴旋转，模拟真实 RM 小陀螺；底盘半径约 0.18~0.28m)
+    omega = rng.uniform(0.0, 20.0) * rng.choice([-1.0, 1.0])
+    spin_radius = rng.uniform(0.18, 0.28)
+    d_yaw = omega * t_exp
+    d_pitch = rng.uniform(-2.0, 2.0) * t_exp
+    d_roll = rng.uniform(-2.0, 2.0) * t_exp
+
+    # Part 局部 +X 朝前，因此底盘旋转中心在装甲板后方 (-X 方向) spin_radius 处
+    pivot_p = center_p + Vector((-spin_radius, 0.0, 0.0))
+    T_to_p = Matrix.Translation(pivot_p)
+    T_from_p = Matrix.Translation(-pivot_p)
+
+    part_obj.animation_data_clear()
+    part_obj.rotation_mode = "QUATERNION"
+
+    # shutter=1.0, position='CENTER' @ frame=2 -> 采样 [1.5, 2.5]
+    # 因此 frame=1 放 -1.0*delta, frame=2 放 0, frame=3 放 +1.0*delta -> [1.5, 2.5] 总位移恰好等于 delta!
+    frame_matrices = {}
+    for frame, s in ((1, -1.0), (2, 0.0), (3, 1.0)):
+        R_spin = Euler((s * d_roll, s * d_pitch, s * d_yaw), "XYZ").to_matrix().to_4x4()
+        M_f = Matrix.Translation(delta_trans * s) @ base_matrix @ T_to_p @ R_spin @ T_from_p
+        frame_matrices[frame] = M_f
+        loc, rot, sca = M_f.decompose()
+        part_obj.location = loc
+        part_obj.rotation_quaternion = rot
+        part_obj.scale = sca
+        part_obj.keyframe_insert(data_path="location", frame=frame)
+        part_obj.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+        part_obj.keyframe_insert(data_path="scale", frame=frame)
+
+    # 强制线性插值，保证曝光窗口内匀速运动
+    if part_obj.animation_data and part_obj.animation_data.action:
+        act = part_obj.animation_data.action
+        fcurves = getattr(act, "fcurves", None)
+        if fcurves is not None:
+            for fc in fcurves:
+                for kp in fc.keyframe_points:
+                    kp.interpolation = "LINEAR"
+
+    scene.render.use_motion_blur = True
+    scene.render.motion_blur_position = "CENTER"
+    scene.render.motion_blur_shutter = 1.0
+    scene.frame_set(2)
+    bpy.context.view_layer.update()
+
+    return {
+        "t_exp_ms": round(t_exp * 1000.0, 3),
+        "v_mps": round(v_mag, 3),
+        "omega_rads": round(omega, 3),
+        "frame_matrices": frame_matrices,
+    }
+
+
+def main():
+    args = parse_args()
+    rng = random.Random(args.seed)
+    manifest_path = Path(args.manifest).resolve()
+    out_dir = manifest_path.parent
+    rgba_dir = out_dir / "render_rgba"
+    rgba_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest = json.loads(manifest_path.read_text())
+
+    scene = bpy.context.scene
+    setup_gpu(scene)
+    scene.cycles.samples = args.samples
+    scene.render.use_compositing = False
+    scene.render.film_transparent = True
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGBA"
+
+    part = bpy.data.objects["Part"]
+    cam = bpy.data.objects["相机 | 装甲板"]
+    scene.camera = cam
+
+    # 相机固定在世界原点，朝 -Z 看 (+X 右, +Y 上)，完全对齐 OpenCV -> Blender 变换
+    cam.location = Vector((0.0, 0.0, 0.0))
+    cam.rotation_euler = Euler((0.0, 0.0, 0.0), "XYZ")
+    cam.data.type = "PERSP"
+    cam.data.sensor_fit = "HORIZONTAL"
+    cam.data.sensor_width = 36.0
+    cam.data.clip_start = 0.05
+    cam.data.clip_end = 50.0
+
+    # Part 局部外灯罩角点与静态转换矩阵
+    corners_local, center_p = get_diffuser_3d_corners(part)
+    T_p2a = build_part_to_armor_matrix(center_p)
+    T_cv2bl = Matrix(
+        (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, -1.0, 0.0, 0.0),
+            (0.0, 0.0, -1.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+    )
+
+    # 初始化域随机化资产：材质污损节点、球壳面光池、局部遮挡物 (暗色支架 + 荧光绿弹丸)
+    mat_handles = setup_dr_materials(part)
+    dr_lights = create_dr_area_lights(scene, count=3)
+    occ_assets = create_dr_occluders(scene)
+
+    # 获取节点与原有灯光引用
+    em_node = None
+    mat_led = bpy.data.materials.get("LED | 红色内灯芯")
+    if mat_led and mat_led.node_tree:
+        for n in mat_led.node_tree.nodes:
+            if n.type == "EMISSION":
+                em_node = n
+                break
+
+    bg_node = None
+    if scene.world and scene.world.node_tree:
+        for n in scene.world.node_tree.nodes:
+            if n.type == "BACKGROUND":
+                bg_node = n
+                break
+
+    orig_lights = [o for o in bpy.data.objects if o.type == "LIGHT" and not o.name.startswith("DR_Area_")]
+    base_light_energy = {l.name: l.data.energy for l in orig_lights}
+
+    rendered_items = []
+    reproj_diffs = []
+
+    for idx, item in enumerate(manifest["items"]):
+        w, h = int(item["width"]), int(item["height"])
+        scene.render.resolution_x = w
+        scene.render.resolution_y = h
+        scene.render.resolution_percentage = 100
+
+        out_armors = []
+        for a_idx, armor in enumerate(item["armors"]):
+            pnp = armor["pnp"]
+            opt = armor["optical"]
+
+            # 设置精确等效焦距
+            cam.data.lens = float(pnp["fx"]) * cam.data.sensor_width / float(w)
+            cam.data.shift_x = (0.5 * w - float(pnp["cx"])) / float(w)
+            cam.data.shift_y = (float(pnp["cy"]) - 0.5 * h) / float(w)
+
+            # 组装 T_A2cv 并计算基准世界矩阵
+            R = pnp["R"]
+            t = pnp["t"]
+            T_a2cv = Matrix(
+                (
+                    (R[0][0], R[0][1], R[0][2], t[0]),
+                    (R[1][0], R[1][1], R[1][2], t[1]),
+                    (R[2][0], R[2][1], R[2][2], t[2]),
+                    (0.0, 0.0, 0.0, 1.0),
+                )
+            )
+            base_mat = T_cv2bl @ T_a2cv @ T_p2a
+
+            # [DR-4] 物理运动模糊关键帧 (0.5-3.0ms 曝光, 0-4m/s 平移 + 0-20rad/s 自转)
+            mb_info = configure_motion_blur_keyframes(scene, part, base_mat, center_p, rng)
+            armor_world_pos = base_mat @ center_p
+            armor_depth = max(0.25, float(-armor_world_pos.z))
+
+            # [DR-4] 随机景深 (DOF)
+            use_dof = rng.random() < 0.65
+            cam.data.dof.use_dof = use_dof
+            dof_fstop = None
+            if use_dof:
+                cam.data.dof.focus_distance = armor_depth * rng.uniform(0.90, 1.12)
+                dof_fstop = round(rng.uniform(4.0, 16.0), 2)
+                cam.data.dof.aperture_fstop = dof_fstop
+
+            # 投影精确 3D 外灯罩 4 角点 (严格基于曝光中点 frame=2 的 base_mat)
+            gt_kpts_norm = []
+            for c_loc in corners_local:
+                c_world = base_mat @ c_loc
+                uvw = world_to_camera_view(scene, cam, c_world)
+                gt_kpts_norm.append([round(float(uvw.x), 6), round(float(1.0 - uvw.y), 6)])
+
+            orig_k = armor["orig_kpts_px"]
+            err = sum(
+                math.hypot(gt_kpts_norm[i][0] * w - orig_k[i][0], gt_kpts_norm[i][1] * h - orig_k[i][1])
+                for i in range(4)
+            ) / 4.0
+            reproj_diffs.append(err)
+
+            # [DR-5] 随机 3D 局部遮挡物 (25% 概率：65% 荧光绿 17mm/42mm 飞行弹丸，35% 暗色哑光枪管/支架)
+            occ_bar = occ_assets["bar"]
+            occ_bar_bsdf = occ_assets["bar_bsdf"]
+            occ_pellets = occ_assets["pellets"]
+            occ_pellet_bsdf = occ_assets["pellet_bsdf"]
+            occ_bar.hide_render = True
+            for sp in occ_pellets:
+                sp.hide_render = True
+                sp.animation_data_clear()
+
+            occluder_type = "none"
+            occluded = rng.random() < 0.25
+            if occluded:
+                cam_dir = (-armor_world_pos).normalized()
+                right_axis = (base_mat.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
+                up_axis = (base_mat.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
+
+                if rng.random() < 0.65:
+                    # 荧光绿 RM 弹丸 (17mm 小弹丸或 42mm 大弹丸，附带真实高速飞行运动模糊)
+                    is_42mm = rng.random() < 0.28
+                    rad = 0.021 if is_42mm else 0.0085
+                    occluder_type = "pellet_42mm" if is_42mm else "pellet_17mm"
+                    num_p = 1 if is_42mm else rng.randint(1, 2)
+                    if "Emission Strength" in occ_pellet_bsdf.inputs:
+                        occ_pellet_bsdf.inputs["Emission Strength"].default_value = rng.uniform(0.25, 1.6)
+                    occ_pellet_bsdf.inputs["Base Color"].default_value = (
+                        rng.uniform(0.12, 0.26),
+                        rng.uniform(0.85, 1.0),
+                        rng.uniform(0.03, 0.12),
+                        1.0,
+                    )
+                    t_exp_s = mb_info["t_exp_ms"] / 1000.0
+                    for pi in range(num_p):
+                        sp = occ_pellets[pi]
+                        sp.hide_render = False
+                        sp.scale = Vector((rad, rad, rad))
+                        p_pos = (
+                            armor_world_pos
+                            + cam_dir * rng.uniform(0.04, 0.22)
+                            + right_axis * rng.uniform(-0.065, 0.065)
+                            + up_axis * rng.uniform(-0.040, 0.040)
+                        )
+                        # 弹丸高速飞行 (5~22 m/s) 产生自然绿色飞弹拖尾
+                        p_vel = Vector((rng.uniform(-1.0, 1.0), rng.uniform(-0.6, 0.6), rng.uniform(-0.4, 0.4))).normalized()
+                        p_disp = p_vel * (rng.uniform(5.0, 22.0) * t_exp_s)
+                        for frame, s in ((1, -1.0), (2, 0.0), (3, 1.0)):
+                            sp.location = p_pos + p_disp * s
+                            sp.keyframe_insert(data_path="location", frame=frame)
+                        if sp.animation_data and sp.animation_data.action:
+                            fcs = getattr(sp.animation_data.action, "fcurves", None)
+                            if fcs:
+                                for fc in fcs:
+                                    for kp in fc.keyframe_points:
+                                        kp.interpolation = "LINEAR"
+                    scene.frame_set(2)
+                    bpy.context.view_layer.update()
+                else:
+                    # 暗色哑光枪管/车体边缘
+                    occluder_type = "dark_bar"
+                    occ_bar.hide_render = False
+                    edge_side = rng.choice([-1.0, 1.0])
+                    if rng.random() < 0.5:
+                        lat_off = right_axis * (edge_side * rng.uniform(0.055, 0.085)) + up_axis * rng.uniform(-0.045, 0.045)
+                    else:
+                        lat_off = right_axis * rng.uniform(-0.065, 0.065) + up_axis * (edge_side * rng.uniform(0.032, 0.055))
+                    occ_bar.location = armor_world_pos + cam_dir * rng.uniform(0.06, 0.18) + lat_off
+                    occ_bar.rotation_euler = Euler(
+                        (rng.uniform(-1.2, 1.2), rng.uniform(-1.2, 1.2), rng.uniform(-1.2, 1.2)),
+                        "XYZ",
+                    )
+                    occ_bar.scale = Vector((rng.uniform(0.6, 1.4), rng.uniform(0.6, 1.4), rng.uniform(0.5, 1.0)))
+                    ov = rng.uniform(0.008, 0.032)
+                    occ_bar_bsdf.inputs["Base Color"].default_value = (ov, ov, ov * 1.08, 1.0)
+                    occ_bar_bsdf.inputs["Roughness"].default_value = rng.uniform(0.55, 0.92)
+                    occ_bar_bsdf.inputs["Metallic"].default_value = rng.uniform(0.03, 0.15)
+
+            # 计算曝光窗口内 Part 包围盒投影，留足运动模糊余量开启 render border 局部渲染
+            bb_uv = []
+            for fm in mb_info["frame_matrices"].values():
+                for c in part.bound_box:
+                    bb_uv.append(world_to_camera_view(scene, cam, fm @ Vector(c)))
+            umin = max(0.0, min(v.x for v in bb_uv) - 0.06)
+            umax = min(1.0, max(v.x for v in bb_uv) + 0.06)
+            vmin = max(0.0, min(v.y for v in bb_uv) - 0.07)
+            vmax = min(1.0, max(v.y for v in bb_uv) + 0.07)
+
+            scene.render.use_border = True
+            scene.render.use_crop_to_border = False
+            scene.render.border_min_x = umin
+            scene.render.border_max_x = umax
+            scene.render.border_min_y = vmin
+            scene.render.border_max_y = vmax
+
+            # [DR-3] 切换多数字贴纸并随机扰动 PBR 材质与程序化污损
+            veh_img_map = {
+                0: "sentry.png",
+                2: "2.png",
+                3: "3.png",
+                4: "4.png",
+                5: "outpost.png",
+                6: "base.png",
+            }
+            tveh = int(armor.get("target_vehicle", 3))
+            img_name = veh_img_map.get(tveh, "3.png")
+            if "sticker" in mat_handles and "tex_img" in mat_handles["sticker"] and img_name in bpy.data.images:
+                mat_handles["sticker"]["tex_img"].image = bpy.data.images[img_name]
+            randomize_materials(mat_handles, rng)
+
+            # 应用基础曝光 + 轻微随机抖动
+            amb_r, amb_g, amb_b = opt["ambient_rgb"]
+            lscale = float(opt["light_scale"])
+            exp_val = float(opt["exposure"]) + rng.uniform(-0.35, 0.35)
+            scene.view_settings.exposure = exp_val
+
+            if bg_node is not None:
+                bg_str = max(0.03, float(opt["ambient_luma"]) / 255.0 * rng.uniform(0.40, 0.95))
+                bg_node.inputs[0].default_value = (amb_r * bg_str, amb_g * bg_str, amb_b * bg_str, 1.0)
+                bg_node.inputs[1].default_value = 1.0
+
+            # 弱化原有固定灯光，改由球壳随机多面光主导
+            for l in orig_lights:
+                l.data.color = (amb_r, amb_g, amb_b)
+                l.data.energy = base_light_energy[l.name] * lscale * rng.uniform(0.05, 0.25)
+
+            # [DR-2] 球壳随机采样 1~3 盏 AREA 发光面 (随机位置/大小/色温/能量)
+            num_active_lights = rng.randint(1, len(dr_lights))
+            for li, dl in enumerate(dr_lights):
+                if li >= num_active_lights:
+                    dl.data.energy = 0.0
+                    continue
+                dist = rng.uniform(0.65, 3.2)
+                az = rng.uniform(-1.85, 1.85)
+                el = rng.uniform(0.08, 1.35)
+                offset = Vector(
+                    (
+                        dist * math.cos(el) * math.sin(az),
+                        dist * math.sin(el),
+                        dist * math.cos(el) * math.cos(az),
+                    )
+                )
+                dl.location = armor_world_pos + offset
+                direction = armor_world_pos - dl.location
+                dl.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+                dl.data.size = rng.uniform(0.25, 1.6)
+                dl.data.size_y = rng.uniform(0.25, 1.6)
+                # 色温 2800K~9500K 与现场色偏混合
+                kr, kg, kb = kelvin_to_rgb(rng.uniform(2800.0, 9500.0))
+                mix_a = rng.uniform(0.35, 0.75)
+                dl.data.color = (
+                    mix_a * amb_r + (1.0 - mix_a) * kr,
+                    mix_a * amb_g + (1.0 - mix_a) * kg,
+                    mix_a * amb_b + (1.0 - mix_a) * kb,
+                )
+                # 能量按平方反比距离自适应，再乘宽范围随机系数
+                dl.data.energy = rng.uniform(25.0, 140.0) * (dist ** 2) * lscale / max(num_active_lights, 1)
+
+            # LED 颜色与宽范围发光强度随机化 (支持 target_color=2 不发光熄灭状态)
+            if em_node is not None:
+                tcol = int(armor["target_color"])
+                if tcol == 2:
+                    em_node.inputs[0].default_value = (0.05, 0.05, 0.05, 1.0)
+                    em_node.inputs[1].default_value = 0.0
+                else:
+                    em_str = float(rng.uniform(2200.0, 6200.0)) * (2.0 ** (-exp_val - 2.5)) * 0.72
+                    em_str = max(1000.0, min(em_str, 9500.0))
+                    if tcol == 0:
+                        em_node.inputs[0].default_value = (1.0, rng.uniform(0.008, 0.032), rng.uniform(0.001, 0.008), 1.0)
+                    else:
+                        em_node.inputs[0].default_value = (rng.uniform(0.006, 0.025), rng.uniform(0.08, 0.22), 1.0, 1.0)
+                    em_node.inputs[1].default_value = em_str
+
+            rgba_path = rgba_dir / f"r3d_{item['id']}_{a_idx}.png"
+            scene.render.filepath = str(rgba_path)
+            bpy.ops.render.render(write_still=True)
+
+            armor_out = dict(armor)
+            armor_out["render_rgba"] = str(rgba_path)
+            armor_out["gt_kpts_norm"] = gt_kpts_norm
+            armor_out["dr"] = {
+                "t_exp_ms": mb_info["t_exp_ms"],
+                "v_mps": mb_info["v_mps"],
+                "omega_rads": mb_info["omega_rads"],
+                "dof_fstop": dof_fstop,
+                "num_lights": num_active_lights,
+                "occluded": occluded,
+                "occluder_type": occluder_type,
+                "exposure": round(exp_val, 3),
+            }
+            xs = [pt[0] for pt in gt_kpts_norm]
+            ys = [pt[1] for pt in gt_kpts_norm]
+            armor_out["gt_bbox_norm"] = [
+                round((min(xs) + max(xs)) * 0.5, 6),
+                round((min(ys) + max(ys)) * 0.5, 6),
+                round(max(xs) - min(xs), 6),
+                round(max(ys) - min(ys), 6),
+            ]
+            out_armors.append(armor_out)
+
+        rendered_items.append(
+            {
+                "id": item["id"],
+                "orig_img": item["orig_img"],
+                "erased_bg": item["erased_bg"],
+                "width": w,
+                "height": h,
+                "armors": out_armors,
+            }
+        )
+        if (idx + 1) % 15 == 0 or idx + 1 == len(manifest["items"]):
+            print(f"[blender_render_3d] Progress {idx + 1}/{len(manifest['items'])}")
+
+    mean_err = sum(reproj_diffs) / max(len(reproj_diffs), 1)
+    print(f"[blender_render_3d] Done! Rendered {len(rendered_items)} frames. Mean 3D->2D alignment diff={mean_err:.2f}px")
+    (out_dir / "render_meta.json").write_text(json.dumps({"count": len(rendered_items), "items": rendered_items}, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

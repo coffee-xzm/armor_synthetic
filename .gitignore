@@ -1,0 +1,6 @@
+AGENTS.md
+thirdparty/
+tmp/
+data/
+outputs/
+**/__pycache__/

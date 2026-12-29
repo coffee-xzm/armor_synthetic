@@ -777,13 +777,34 @@ def composite(args):
                 degrade_v3b=args.degrade_v3b,
                 crop=armor.get("crop"),
                 bloom_boost=bool(armor.get("bloom_boost", False)),
+                plan_a3=bool(getattr(args, "plan_a3", False)),
             )
             kpts = np.clip(np.array(armor["gt_kpts_norm"], dtype=np.float64), 0.0, 1.0)
             tveh = int(armor.get("target_vehicle", 3))
-            ulm_objs.append((int(armor["target_color"]), tveh, armor["gt_bbox_norm"], kpts))
+            tcol = int(armor["target_color"])
+            ulm_objs.append((tcol, tveh, armor["gt_bbox_norm"], kpts))
+            for ep in armor.get("extra_plates", []):
+                ek = np.clip(np.array(ep["gt_kpts_norm"], dtype=np.float64), 0.0, 1.0)
+                ulm_objs.append((tcol, tveh, ep["gt_bbox_norm"], ek))
 
         if not ulm_objs:
             continue
+
+        if getattr(args, "hikrobot_cam", False):
+            k_list = [o[3].tolist() for o in ulm_objs]
+            comp, k_list_new = s3d.apply_hikrobot_pipeline(comp, k_list, rng)
+            new_ulm_objs = []
+            for (tcol, tveh, _, _), nk in zip(ulm_objs, k_list_new):
+                ka = np.clip(np.array(nk, dtype=np.float64), 0.0, 1.0)
+                xs_n, ys_n = ka[:, 0], ka[:, 1]
+                nb = [
+                    round(float((xs_n.min() + xs_n.max()) * 0.5), 6),
+                    round(float((ys_n.min() + ys_n.max()) * 0.5), 6),
+                    round(float(xs_n.max() - xs_n.min()), 6),
+                    round(float(ys_n.max() - ys_n.min()), 6),
+                ]
+                new_ulm_objs.append((tcol, tveh, nb, ka))
+            ulm_objs = new_ulm_objs
 
         if args.degrade_v3b:
             jpeg_q = int(rng.integers(78, 96))
@@ -1226,6 +1247,7 @@ def main():
     p_prep.add_argument("--n-free", type=int, default=1000)
     p_prep.add_argument("--max-scan", type=int, default=0)
     p_prep.add_argument("--max-ar", type=float, default=3.0, help="过滤疑似大装甲板的最大宽高比 w/h")
+    p_prep.add_argument("--no-ar-filter", action="store_true", help="禁用 W/H 宽高比过滤 (PlanA3 大小板共存推荐)")
     p_prep.add_argument("--max-pitch", type=float, default=32.0, help="过滤异常 PnP 俯仰角 |pitch| 上限 (度)")
     p_prep.add_argument("--allow-repeat", action="store_true", help="干净唯一帧不足时允许新随机化二次采样补足数量")
     p_prep.add_argument("--off-prob", type=float, default=0.10)
@@ -1240,8 +1262,11 @@ def main():
     p_comp.add_argument("--ds-name", type=str, default="ds_pure_synth_v2_1500")
     p_comp.add_argument("--degrade-v3", action="store_true")
     p_comp.add_argument("--degrade-v3b", action="store_true")
+    p_comp.add_argument("--plan-a3", action="store_true", help="启用 PlanA3 光学/对比度/电光青蓝灯条/放松光晕掩码")
+    p_comp.add_argument("--hikrobot-cam", action="store_true", help="启用 HikRobot 全局快门 BayerRG8 + 径向畸变(同步映射KP) + 连续AWB")
     p_comp.add_argument("--clean-val", action="store_true", help="验证集剔除 1 号与大装甲板目标")
     p_comp.add_argument("--val-max-ar", type=float, default=3.0)
+    p_comp.add_argument("--no-ar-filter", action="store_true", help="禁用验证集 W/H 宽高比过滤")
     p_comp.add_argument("--neg-ratio", type=float, default=0.0, help="按正样本数比例加入纯背景负样本 (如 0.15)")
     p_comp.add_argument("--neg-count", type=int, default=0, help="显式指定纯背景负样本数量，覆盖 --neg-ratio")
     p_comp.add_argument("--neg-bg-dirs", nargs="*", default=[], help="外部/场馆无装甲板背景目录，支持 path、tag=path 或 tag=path:count")
@@ -1273,6 +1298,11 @@ def main():
     p_tr.add_argument("--save-summary", type=str, default="")
 
     args = p.parse_args()
+    if getattr(args, "no_ar_filter", False):
+        if hasattr(args, "max_ar"):
+            args.max_ar = 99.0
+        if hasattr(args, "val_max_ar"):
+            args.val_max_ar = 99.0
     if args.cmd == "prepare":
         prepare(args)
     elif args.cmd == "composite":

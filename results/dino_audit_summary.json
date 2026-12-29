@@ -1,0 +1,283 @@
+{
+  "dino_and_histograms": {
+    "full_frame": {
+      "centroid_cos": 0.9196385145187378,
+      "mmd2": 0.06731569766998291
+    },
+    "crop_mmd2": {
+      "R4_hit": {
+        "vs_Synth_R4": 0.1128,
+        "vs_Synth_B4": 0.1235,
+        "1nn_cos_dist_same": 0.2439
+      },
+      "R4_miss": {
+        "vs_Synth_R4": 0.1092,
+        "vs_Synth_B4": 0.1157,
+        "1nn_cos_dist_same": 0.2817
+      },
+      "B4_hit": {
+        "vs_Synth_R4": 0.0987,
+        "vs_Synth_B4": 0.0797,
+        "1nn_cos_dist_same": 0.2531
+      },
+      "B4_miss": {
+        "vs_Synth_R4": 0.127,
+        "vs_Synth_B4": 0.1132,
+        "1nn_cos_dist_same": 0.3065
+      }
+    },
+    "hist_medians": {
+      "R4_hit": {
+        "full_lum": 59.411,
+        "digit_lum": 174.104,
+        "bg_lum": 37.417,
+        "contrast": 131.769,
+        "digit_B-R": 26.116,
+        "sat_frac": 0.263,
+        "wh": 2.15,
+        "diag": 90.291
+      },
+      "R4_miss": {
+        "full_lum": 62.523,
+        "digit_lum": 196.286,
+        "bg_lum": 51.477,
+        "contrast": 126.871,
+        "digit_B-R": 0.299,
+        "sat_frac": 0.264,
+        "wh": 1.934,
+        "diag": 63.744
+      },
+      "B4_hit": {
+        "full_lum": 75.875,
+        "digit_lum": 205.257,
+        "bg_lum": 60.703,
+        "contrast": 139.192,
+        "digit_B-R": 11.267,
+        "sat_frac": 0.209,
+        "wh": 1.895,
+        "diag": 63.488
+      },
+      "B4_miss": {
+        "full_lum": 79.011,
+        "digit_lum": 190.16,
+        "bg_lum": 46.984,
+        "contrast": 136.21,
+        "digit_B-R": 11.042,
+        "sat_frac": 0.158,
+        "wh": 2.04,
+        "diag": 54.34
+      },
+      "Synth_R4": {
+        "full_lum": 68.179,
+        "digit_lum": 219.89,
+        "bg_lum": 69.423,
+        "contrast": 87.982,
+        "digit_B-R": -0.91,
+        "sat_frac": 0.129,
+        "wh": 1.713,
+        "diag": 68.1
+      },
+      "Synth_B4": {
+        "full_lum": 68.332,
+        "digit_lum": 181.632,
+        "bg_lum": 60.139,
+        "contrast": 80.091,
+        "digit_B-R": 0.0,
+        "sat_frac": 0.116,
+        "wh": 1.725,
+        "diag": 66.412
+      }
+    }
+  },
+  "hebust_c2psa_big_armor_scan_3022": {
+    "scope": "FULL_3022",
+    "s1_count": 29,
+    "s0_count": 3906,
+    "s1_by_gt_cls": {
+      "B_no4->s1_o4(n4B)": 22,
+      "B_no4->s1_o1(heroB)": 2,
+      "R_no4->s1_o4(n4B)": 2,
+      "R_no2->s1_o1(heroB)": 2,
+      "R_no3->s1_o1(heroB)": 1
+    },
+    "s1_by_seg": {
+      "3500-3749": 5,
+      "3750-3999": 3,
+      "4000-4249": 8,
+      "4250-4499": 10,
+      "4750-4999": 2,
+      "6250-6499": 1
+    },
+    "s1_stems": [
+      "3602.jpg",
+      "3634.jpg",
+      "3676.jpg",
+      "3711.jpg",
+      "3726.jpg",
+      "3755.jpg",
+      "3924.jpg",
+      "3966.jpg",
+      "4033.jpg",
+      "4084.jpg",
+      "4096.jpg",
+      "4101.jpg",
+      "4104.jpg",
+      "4107.jpg",
+      "4114.jpg",
+      "4121.jpg",
+      "4268.jpg",
+      "4276.jpg",
+      "4281.jpg",
+      "4282.jpg",
+      "4283.jpg",
+      "4291.jpg",
+      "4292.jpg",
+      "4293.jpg",
+      "4295.jpg",
+      "4298.jpg",
+      "4853.jpg",
+      "4918.jpg",
+      "6348.jpg"
+    ]
+  },
+  "b4_clip_3600_4304_ablation": {
+    "counts_in_clip": {
+      "B_no4": 500,
+      "R_no4": 64,
+      "R_no3": 1
+    },
+    "ar_gt_3_in_ds_clean_val_full": {
+      "B_no4": 26,
+      "R_out": 3,
+      "B_no2": 1,
+      "B_no3": 1,
+      "total": 31
+    },
+    "PlanA2_8k_at_025": {
+      "all": {
+        "R4": "469/615 (76.3%)",
+        "B4": "586/1047 (56.0%)"
+      },
+      "drop_ARgt3": {
+        "R4": "469/615 (76.3%)",
+        "B4": "582/1021 (57.0%)"
+      },
+      "drop_3600_4304": {
+        "R4": "448/551 (81.3%)",
+        "B4": "375/547 (68.6%)"
+      }
+    },
+    "PlanA2_16k_at_025": {
+      "all": {
+        "R4": "429/615 (69.8%)",
+        "B4": "565/1047 (54.0%)"
+      },
+      "drop_ARgt3": {
+        "R4": "429/615 (69.8%)",
+        "B4": "561/1021 (54.9%)"
+      },
+      "drop_3600_4304": {
+        "R4": "410/551 (74.4%)",
+        "B4": "349/547 (63.8%)"
+      }
+    },
+    "PlanA2_8k_3600_4304_by_hebust_coord": {
+      "coord_BIG_s1": {
+        "hit": 20,
+        "tot": 45,
+        "recall_pct": 44.4,
+        "diag_p50": 94.1,
+        "ar_p50": 2.81
+      },
+      "coord_s0_o4_all": {
+        "hit": 155,
+        "tot": 258,
+        "recall_pct": 60.1,
+        "diag_p50": 41.3,
+        "ar_p50": 2.19
+      },
+      "coord_s0_o4_lt35": {
+        "hit": 51,
+        "tot": 83,
+        "recall_pct": 61.4,
+        "diag_p50": 29.9,
+        "ar_p50": 1.85
+      },
+      "coord_s0_o4_ge35": {
+        "hit": 104,
+        "tot": 175,
+        "recall_pct": 59.4,
+        "diag_p50": 47.6,
+        "ar_p50": 2.33
+      },
+      "coord_s0_other": {
+        "hit": 10,
+        "tot": 26,
+        "recall_pct": 38.5,
+        "diag_p50": 29.1,
+        "ar_p50": 2.12
+      },
+      "coord_NONE_all": {
+        "hit": 26,
+        "tot": 171,
+        "recall_pct": 15.2,
+        "diag_p50": 28.2,
+        "ar_p50": 1.33
+      },
+      "coord_NONE_lt35": {
+        "hit": 10,
+        "tot": 119,
+        "recall_pct": 8.4,
+        "diag_p50": 22.1,
+        "ar_p50": 1.19
+      },
+      "coord_NONE_ge35": {
+        "hit": 16,
+        "tot": 52,
+        "recall_pct": 30.8,
+        "diag_p50": 49.7,
+        "ar_p50": 1.68
+      }
+    },
+    "PlanA2_8k_vs_hebust_c2psa_no4": {
+      "s1_B4_R4": {
+        "n": 26,
+        "at_005_pct": 53.8,
+        "at_025_pct": 34.6,
+        "at_050_pct": 26.9,
+        "conf_p50": 0.055,
+        "conf_p90": 0.83
+      },
+      "s0_B4_R4": {
+        "n": 1291,
+        "at_005_pct": 89.5,
+        "at_025_pct": 78.9,
+        "at_050_pct": 68.2,
+        "conf_p50": 0.772,
+        "conf_p90": 0.917
+      },
+      "s1_B4": {
+        "n": 24,
+        "at_005_pct": 50.0,
+        "at_025_pct": 29.2,
+        "at_050_pct": 20.8,
+        "conf_p50": 0.026,
+        "conf_p90": 0.803
+      },
+      "s0_B4": {
+        "n": 764,
+        "at_005_pct": 86.6,
+        "at_025_pct": 73.3,
+        "at_050_pct": 59.3,
+        "conf_p50": 0.64,
+        "conf_p90": 0.901
+      }
+    }
+  },
+  "hikrobot_pipeline": {
+    "pixel_format": "PixelType_Gvsp_BayerRG8 (CV_8U)",
+    "demosaic": "cv::cvtColor(img, dst_image, cv::COLOR_BayerRG2RGB)",
+    "awb": "BalanceWhiteAuto = CONTINUOUS",
+    "exposure_gain": "OFF (manual), global shutter, 150 fps"
+  }
+}

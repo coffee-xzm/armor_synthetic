@@ -247,7 +247,7 @@ def write_csv(unified: dict[str, Any], path: Path) -> None:
         "box_mAP50", "box_mAP50_95", "pose_mAP50", "pose_mAP50_95",
         "full_B3R3_P@0.25", "full_B3R3_R@0.25", "full_B3R3_F1@0.25",
         "full_ALL_P@0.25", "full_ALL_R@0.25", "full_ALL_F1@0.25",
-        "full_no2%", "full_no3%", "full_no4%", "full_no5%",
+        "full_no2%", "full_no3%", "full_no4%", "full_outpost%",
         "full_>110%", "full_kpt_med", "full_PCK5",
         "rmuc_FP100@0.25", "neg_ext_FP100@0.25",
         "v763_B3R3_F1@0.25", "v763_ALL_F1@0.25",
@@ -281,7 +281,7 @@ def write_csv(unified: dict[str, Any], path: Path) -> None:
             "full_no2%": _pct_from_str(pc.get("2")),
             "full_no3%": _pct_from_str(pc.get("3")),
             "full_no4%": _pct_from_str(pc.get("4")),
-            "full_no5%": _pct_from_str(pc.get("5")),
+            "full_outpost%": _pct_from_str(pc.get("5")),
             "full_>110%": _pct_from_str(fb.get("recall_by_diag", {}).get(">110")),
             "full_kpt_med": fb.get("kpt_med"),
             "full_PCK5": fb.get("pck5"),
@@ -382,7 +382,7 @@ def plot_recall_breakdown(unified: dict[str, Any]) -> None:
 
     # Panel 1: Per-class recall (ALL)
     cls_keys = ["2", "3", "4", "5"]
-    cls_lbls = ["no2 (1,785)", "no3 (705)", "no4 (1,662)", "no5 (590)"]
+    cls_lbls = ["no2 (1,785)", "no3 (705)", "no4 (1,662)", "outpost (590)"]
     x = np.arange(len(cls_keys))
     w = 0.82 / len(sel)
     for i, name in enumerate(sel):
@@ -432,9 +432,9 @@ def plot_color_asymmetry_and_cm(unified: dict[str, Any]) -> None:
 
     fig, axes = plt.subplots(1, len(targets) + 1, figsize=(6.2 * (len(targets) + 1), 5.0), constrained_layout=True)
     gt_rows = ["2", "3", "4", "5"]
-    gt_lbls = ["no2", "no3", "no4", "no5"]
+    gt_lbls = ["no2", "no3", "no4", "outpost"]
     pred_cols = ["0", "2", "3", "4", "5", "6", "MISS"]
-    pred_lbls = ["sen", "no2", "no3", "no4", "no5", "base", "MISS"]
+    pred_lbls = ["sen", "no2", "no3", "no4", "outpost", "base", "MISS"]
 
     for idx, name in enumerate(targets):
         cm = models[name]["confusion_matrix_full_3022"]["veh_cm"]
@@ -484,10 +484,10 @@ def plot_color_asymmetry_and_cm(unified: dict[str, Any]) -> None:
             h = b.get_height()
             ax_c.text(b.get_x() + b.get_width() / 2, h + 0.8, f"{h:.0f}", ha="center", va="bottom", fontsize=7)
     ax_c.set_xticks(xc)
-    ax_c.set_xticklabels(["no2", "no3", "no4", "no5"])
+    ax_c.set_xticklabels(["no2", "no3", "no4", "outpost"])
     ax_c.set_ylim(40, 102)
     ax_c.set_ylabel("Exact Recall (%)")
-    ax_c.set_title("Red vs Blue Asymmetry (@0.25)\nBlue lags Red on no2 / no4 / no5")
+    ax_c.set_title("Red vs Blue Asymmetry (@0.25)\nBlue lags Red on no2 / no4 / outpost")
     ax_c.legend(fontsize=8, ncol=2)
 
     fig.savefig(FIG_DIR / "03_color_asymmetry_and_cm.png", dpi=160)

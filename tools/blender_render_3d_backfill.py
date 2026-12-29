@@ -290,23 +290,32 @@ def configure_motion_blur_keyframes(
     center_p: Vector,
     rng: random.Random,
 ) -> dict:
-    """分桶清晰/轻模糊/中模糊生成 3 帧线性关键帧，并钳制最大切向位移 ≤11mm 以保留灯条特征。"""
+    """分桶清晰/轻模糊/中模糊/重度小陀螺模糊生成 3 帧线性关键帧，保留清晰角点同时覆盖近距高速甩枪粗灯条。"""
     u_mb = rng.random()
-    if u_mb < 0.55:
-        # 55% 清晰帧：短曝光、低速，灯条与数字均锐利
+    if u_mb < 0.45:
+        # 45% 清晰帧：短曝光、低速，灯条与数字均锐利（保护 <35px 与亚像素角点精度）
         t_exp = rng.uniform(0.0003, 0.0008)
         v_mag = rng.uniform(0.0, 1.5)
         omega = rng.uniform(0.0, 5.0) * rng.choice([-1.0, 1.0])
-    elif u_mb < 0.85:
-        # 30% 轻模糊：可见轻微拖影，灯条边界仍完整
+        max_disp = 0.011
+    elif u_mb < 0.70:
+        # 25% 轻模糊：可见轻微拖影，灯条边界仍完整
         t_exp = rng.uniform(0.0006, 0.0014)
         v_mag = rng.uniform(0.5, 2.2)
         omega = rng.uniform(2.0, 10.0) * rng.choice([-1.0, 1.0])
-    else:
-        # 15% 中度模糊：肉眼明显有运动感，但钳制位移避免抹除灯条特征
+        max_disp = 0.011
+    elif u_mb < 0.85:
+        # 15% 中度模糊：肉眼明显有运动感
         t_exp = rng.uniform(0.0010, 0.0020)
         v_mag = rng.uniform(1.0, 2.8)
-        omega = rng.uniform(4.0, 12.0) * rng.choice([-1.0, 1.0])
+        omega = rng.uniform(4.0, 14.0) * rng.choice([-1.0, 1.0])
+        max_disp = 0.016
+    else:
+        # 15% 重度小陀螺/甩枪模糊（恢复 v3b 覆盖范围，匹配 5013-5034 近距粗亮灯条形态）
+        t_exp = rng.uniform(0.0012, 0.0028)
+        v_mag = rng.uniform(1.2, 3.8)
+        omega = rng.uniform(8.0, 22.0) * rng.choice([-1.0, 1.0])
+        max_disp = 0.026
 
     # 平移方向 (以水平移动为主，附带少量竖直/前后分量)
     vx_dir = rng.uniform(-1.0, 1.0)
@@ -317,8 +326,6 @@ def configure_motion_blur_keyframes(
 
     # 绕机器人底盘中心竖直轴旋转 (底盘半径约 0.18~0.28m)
     spin_radius = rng.uniform(0.18, 0.28)
-    # 钳制总切向位移 <= 11mm (约 1 条小灯条宽度)，避免极端运动抹掉灯条
-    max_disp = 0.011
     est_disp = (v_mag + abs(omega) * spin_radius) * t_exp
     if est_disp > max_disp and est_disp > 1e-6:
         scale = max_disp / est_disp
@@ -339,7 +346,7 @@ def configure_motion_blur_keyframes(
     part_obj.rotation_mode = "QUATERNION"
 
     # 清晰桶或极小位移跳过 3D 运动模糊与关键帧插值，节省子帧开销并保护灯条锐度
-    use_mb = (u_mb >= 0.55) and (est_disp >= 0.0012)
+    use_mb = (u_mb >= 0.45) and (est_disp >= 0.0012)
     if not use_mb:
         loc, rot, sca = base_matrix.decompose()
         part_obj.location = loc

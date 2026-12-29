@@ -715,20 +715,31 @@ def composite_single_frame(
 
         led_core = np.clip((led_ch - 140.0) / 115.0, 0.0, 1.5) * alpha * led_spatial_mask
         if bloom_boost:
-            white_boost = float(rng.uniform(95.0, 190.0))
+            # 近距过曝灯条白芯横向展宽（模拟 CMOS 饱和溢出 + 水平甩枪拖影，避免仅增强细线）
+            if rng.random() < 0.70:
+                kw = max(3, int(round(armor_diag * rng.uniform(0.035, 0.085))))
+                kw = kw if (kw % 2 == 1) else (kw + 1)
+                kw = min(kw, 25)
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kw, max(3, kw // 3 | 1)))
+                led_core = cv2.dilate(led_core, kernel, iterations=1)
+                led_core = cv2.GaussianBlur(led_core, (0, 0), sigmaX=max(1.2, kw * 0.22), sigmaY=max(0.8, kw * 0.08))
+            white_boost = float(rng.uniform(110.0, 210.0))
         else:
             white_boost = float(rng.uniform(45.0, 130.0))
-        fg_bgr = fg_bgr + (led_core ** 1.3)[..., None] * white_boost
+        fg_bgr = fg_bgr + (led_core ** 1.25)[..., None] * white_boost
 
         halo_sigma = float(np.clip(armor_diag * rng.uniform(0.040, 0.072), 1.6, 10.5))
         if bloom_boost:
-            halo_sigma = float(np.clip(halo_sigma * rng.uniform(1.15, 1.55), 2.5, 16.0))
+            halo_sigma = float(np.clip(halo_sigma * rng.uniform(1.25, 1.75), 3.0, 20.0))
         led_intensity = np.clip(led_ch - 130.0, 0.0, 255.0) * alpha * led_spatial_mask
+        if bloom_boost:
+            # 同步展宽辉光激励源，使电光蓝/红光晕显著覆盖暗板边缘
+            led_intensity = np.maximum(led_intensity, np.clip(led_core * 210.0, 0.0, 255.0))
         led_colored = led_intensity[..., None] * tint_bgr[None, None, :]
         bloom_tight = cv2.GaussianBlur(led_colored, (0, 0), sigmaX=halo_sigma * 0.55)
-        bloom_wide = cv2.GaussianBlur(led_colored, (0, 0), sigmaX=halo_sigma * 1.85)
-        bloom_gain = float(rng.uniform(1.30, 2.15)) if bloom_boost else float(rng.uniform(0.85, 1.50))
-        bloom = (bloom_tight * 0.90 + bloom_wide * 0.45) * bloom_gain
+        bloom_wide = cv2.GaussianBlur(led_colored, (0, 0), sigmaX=halo_sigma * 1.95)
+        bloom_gain = float(rng.uniform(1.45, 2.35)) if bloom_boost else float(rng.uniform(0.85, 1.50))
+        bloom = (bloom_tight * 0.92 + bloom_wide * 0.50) * bloom_gain
 
     # 5. 轻微镜头红/蓝通道色散 (Chromatic Aberration)
     ca_px = float(rng.uniform(0.0, 1.0))

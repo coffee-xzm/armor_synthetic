@@ -6,3 +6,5 @@ outputs/
 **/__pycache__/
 **/*.blend1
 **/*.blend
+.notify.env
+.env.notify

@@ -931,6 +931,21 @@ def composite(args):
         f"[composite] Done! {count} synthetic positive + {neg_written} pure-bg negative = "
         f"{count + neg_written} train images -> {ds}"
     )
+    if getattr(args, "notify", False):
+        try:
+            import notify_email
+
+            notify_email.send_email(
+                subject=f"[armor_learning] 合成完成: {args.ds_name}",
+                body=(
+                    f"数据集: {args.ds_name}\n"
+                    f"路径: {ds}\n"
+                    f"统计: {json.dumps(comp_stats, ensure_ascii=False, indent=2)}\n"
+                ),
+                quiet_if_unconfigured=True,
+            )
+        except Exception as exc:
+            print(f"[composite] WARN: email notify failed: {exc}")
 
 
 def run_diagnostic(model, val_img_dir: Path, val_lbl_dir: Path, imgsz: int = 640) -> dict:
@@ -1174,6 +1189,27 @@ def train(args):
     summary_out.write_text(json.dumps(result, indent=2, ensure_ascii=False))
     print(f"\n================ {run_name} SUMMARY ================")
     print(json.dumps(result, indent=2, ensure_ascii=False))
+    if getattr(args, "notify", False):
+        try:
+            import notify_email
+
+            b3 = result.get("real_b3r3_eval", {})
+            notify_email.send_email(
+                subject=f"[armor_learning] 训练完成: {run_name}",
+                body=(
+                    f"Run: {run_name}\n"
+                    f"Dataset: {args.ds_name}\n"
+                    f"Epochs: {args.epochs}, ImgSz: {args.imgsz}, Batch: {args.batch}, Opt: {args.optimizer}\n"
+                    f"Elapsed: {elapsed_min} min\n"
+                    f"Box mAP50 / 50-95: {result['box_mAP50']} / {result['box_mAP50_95']}\n"
+                    f"Pose mAP50 / 50-95: {result['pose_mAP50']} / {result['pose_mAP50_95']}\n"
+                    f"B3/R3 P/R/F1: {b3.get('precision')} / {b3.get('recall')} / {b3.get('f1')} (FP={b3.get('fp')})\n"
+                    f"Summary: {summary_out}\n"
+                ),
+                quiet_if_unconfigured=True,
+            )
+        except Exception as exc:
+            print(f"[train] WARN: email notify failed: {exc}")
 
     del trainer, val_runner, eval_m
     gc.collect()
@@ -1210,6 +1246,7 @@ def main():
     p_comp.add_argument("--neg-count", type=int, default=0, help="显式指定纯背景负样本数量，覆盖 --neg-ratio")
     p_comp.add_argument("--neg-bg-dirs", nargs="*", default=[], help="外部/场馆无装甲板背景目录，支持 path、tag=path 或 tag=path:count")
     p_comp.add_argument("--no-erased-neg", action="store_true", help="禁止回退使用已擦除的 XJTLU 底图作为负样本 (杜绝漏标污染)")
+    p_comp.add_argument("--notify", action="store_true", help="合成完成后发送邮件通知 (配置来自 gitignored .notify.env)")
     p_comp.add_argument("--seed", type=int, default=42)
 
     p_tr = sub.add_parser("train")
@@ -1232,6 +1269,7 @@ def main():
     p_tr.add_argument("--flipud", type=float, default=0.0)
     p_tr.add_argument("--val", action=argparse.BooleanOptionalAction, default=True)
     p_tr.add_argument("--eval-legacy-val", action="store_true", help="训练后额外在旧版 1000 张 val 上评测以对比历史实验")
+    p_tr.add_argument("--notify", action="store_true", help="训练完成后发送邮件通知 (配置来自 gitignored .notify.env)")
     p_tr.add_argument("--save-summary", type=str, default="")
 
     args = p.parse_args()

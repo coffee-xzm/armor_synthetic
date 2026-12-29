@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Sync the latest `###` section of docs/log.md into README.md.
+"""Sync images and tables from the latest `##` section of docs/log.md into README.md.
 
 GitHub does not render dynamic includes, so README.md stores a static copy
-between HTML marker comments. Run this script (or let the GitHub Actions
-workflow run it on push) to refresh that copy.
+between HTML marker comments. Run this script (or let the local pre-commit
+hook run it) to refresh that copy.
 """
 
 from __future__ import annotations
@@ -22,29 +22,84 @@ END_MARKER = "<!-- END_LATEST_LOG -->"
 LOCAL_FILE_PREFIX = "file:///home/coffee/armor_learning/"
 
 
-def extract_latest_section(markdown: str) -> str:
-    """Return the last `### ` section of the log (without trailing `---`)."""
+def extract_latest_section(markdown: str) -> tuple[str, list[tuple[str, str]]]:
+    """Return the last `## ` heading and its `### ` subsections."""
     lines = markdown.splitlines()
-    starts = [i for i, line in enumerate(lines) if re.match(r"^###\s+", line)]
+    starts = [i for i, line in enumerate(lines) if re.match(r"^##\s+", line)]
     if not starts:
-        raise ValueError(f"No '### ' section found in {LOG_PATH}")
-    section: list[str] = [lines[starts[-1]]]
+        raise ValueError(f"No '## ' section found in {LOG_PATH}")
+    top_heading = lines[starts[-1]]
+    subsections: list[tuple[str, str]] = []
+    current_heading: str | None = None
+    current_lines: list[str] = []
     for line in lines[starts[-1] + 1:]:
-        if re.match(r"^#{1,3}\s+", line):
+        if re.match(r"^##\s+", line):
             break
-        section.append(line)
-    while section and not section[-1].strip():
-        section.pop()
-    while section and re.fullmatch(r"[-*_]{3,}\s*", section[-1]):
-        section.pop()
-        while section and not section[-1].strip():
-            section.pop()
-    return "\n".join(section)
+        if re.match(r"^###\s+", line):
+            if current_heading is not None:
+                subsections.append((current_heading, "\n".join(current_lines)))
+            current_heading = line
+            current_lines = []
+        elif current_heading is not None:
+            current_lines.append(line)
+    if current_heading is not None:
+        subsections.append((current_heading, "\n".join(current_lines)))
+    return top_heading, subsections
 
 
-def demote_headings(section: str) -> str:
-    """Demote headings by one level so the section nests under '## current state'."""
-    return re.sub(r"^(#{2,5})(\s)", r"#\1\2", section, flags=re.MULTILINE)
+def extract_images(text: str) -> list[str]:
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if re.match(r"^\s*!\[[^\]]*\]\([^)]+\)\s*$", line)
+    ]
+
+
+def extract_tables(text: str) -> list[str]:
+    lines = text.splitlines()
+    tables: list[str] = []
+    i = 0
+    while i < len(lines):
+        if not lines[i].lstrip().startswith("|"):
+            i += 1
+            continue
+        table: list[str] = []
+        while i < len(lines) and lines[i].lstrip().startswith("|"):
+            table.append(lines[i].rstrip())
+            i += 1
+        if len(table) >= 2 and re.match(
+            r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$", table[1]
+        ):
+            tables.append("\n".join(table))
+    return tables
+
+
+def demote(heading: str) -> str:
+    return "#" + heading
+
+
+def extract_latest_images_and_tables(markdown: str) -> str:
+    top_heading, subsections = extract_latest_section(markdown)
+    latest_images: tuple[str, list[str]] | None = None
+    latest_tables: tuple[str, list[str]] | None = None
+    for heading, content in subsections:
+        images = extract_images(content)
+        if images:
+            latest_images = (heading, images)
+        tables = extract_tables(content)
+        if tables:
+            latest_tables = (heading, tables)
+
+    blocks = [demote(top_heading)]
+    if latest_images is not None:
+        heading, images = latest_images
+        blocks.append(demote(heading))
+        blocks.extend(images)
+    if latest_tables is not None:
+        heading, tables = latest_tables
+        blocks.append(demote(heading))
+        blocks.extend(tables)
+    return "\n\n".join(blocks)
 
 
 def rewrite_link(target: str) -> str:
@@ -66,9 +121,8 @@ def rewrite_links(section: str) -> str:
 
 
 def render_section() -> str:
-    section = extract_latest_section(LOG_PATH.read_text(encoding="utf-8"))
-    section = demote_headings(section)
-    return rewrite_links(section).strip()
+    markdown = LOG_PATH.read_text(encoding="utf-8")
+    return rewrite_links(extract_latest_images_and_tables(markdown)).strip()
 
 
 def sync(check_only: bool = False) -> bool:

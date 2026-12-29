@@ -6,12 +6,13 @@
 
 <!-- BEGIN_LATEST_LOG -->
 
+### 2026-12-28：PureSynth v3b（去拉伸 + 小装甲无 1 号）与 Scaling（2k → 4k，8k 运行中）
+
+#### 5. Scaling 曲线
+
+![PureSynth v3b Scaling Curves](docs/assets/scaling_curves_v3b.png)
+
 #### 11. 与深大 RobotPilots / 河北科大 Actor&Thinker 开源模型同口径对比（已完成，本地 CPU）
-- **评测脚本**：新增 [bench_opensource_models.py](tools/bench_opensource_models.py)（OpenVINO 跑 SZU，ONNXRuntime 跑 HEBUST），统一在 `ds_clean_val_763`（`760` 张 / `1,217` 小装甲 GT，其中 `no2=138, no3=500, no4=171, outpost=408`）与空场 `tmp/rmuc_neg_pool/images_val`（`199` 张）上同口径测评。
-- **关键框约定发现（已目视复核 [box_convention_check.jpg](tmp/opensource_bench/box_convention_check.jpg)）**：
-  - SZU `Infantry-v8n/v5n` 与本工程一致，均使用**灯条紧贴外接框**（如 `5015.jpg` `h/w=0.57` vs GT `0.51`, `IoU=0.86`）。
-  - HEBUST `praysky_*` 的 `box` 输出是**完整装甲板贴纸框**（如 `5015.jpg` `h/w=1.08`, 对紧贴框 `IoU=0.40`），直接用 `box` 匹配会把正确检出误判为漏检（`R=0.294`）。因此统一改用 **`boundingRect(4 kpts)`** 进行公平匹配（注：SZU/HEBUST 关键点标在灯条中心线，我们标在 `Armor.KP.*` 外边缘，大板 `>110px` 存在 `~2-3px` 系统性约定偏移）。
-- **同口径对比表（`@conf=0.25, IoU=0.5`）**：
 
 | 模型 | 训练数据 | `B3/R3` P / R / F1 | `FP_other / FP_bg` | `KptErr` (均/中位 px) | `PCK@5 / NME` 中位 | `<35px` | `>110px` | `>45°` | `ALL` F1 (`2 / 3 / 4 / 5`) | 空场 `FP/100` (`@0.25 / @0.50`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -22,14 +23,6 @@
 | 我们 `v3b_8000` (纯合成 8k) | `0` 张真图 | `0.6340 / 0.6720 / 0.6524` | `10 / 184` | `4.45 / 2.75` | `79.5% / 7.13%` | `57.3%` | `97.9%` | `40.3%` | `0.6902` (`44.9 / 67.2 / 39.2 / 90.0%`) | `23.62 / 6.03` |
 | 我们 `v3c_4000` (纯合成 4k) | `0` 张真图 | `0.6015 / 0.6340 / 0.6173` | `17 / 193` | `3.85 / 2.46` | `81.1% / 6.86%` | `54.4%` | `72.9%` | `40.3%` | `0.6626` (`41.3 / 63.4 / 46.2 / 86.8%`) | `18.09 / 9.55` |
 | 我们 `FT_rmucNeg` (4k+600 Mode B) | `0` 张真图 | `0.6327 / 0.6340 / 0.6334` | `14 / 170` | `3.86 / 2.42` | `82.0% / 6.84%` | `55.7%` | `62.5%` | `43.4%` | `0.6787` (`42.0 / 63.4 / 43.3 / 87.7%`) | `2.01 / 1.51` |
-
-  - 注：`@conf=0.50` 下 `SZU_v8n` `B3/R3 F1=0.7411` (`P=0.7751, R=0.7100`)，`HEBUST_C2PSA` `F1=0.7611` (`P=0.8282, R=0.7040`)，`HEBUST_CoordAtt` `F1=0.7500` (`P=0.8214, R=0.6900`)。开源模型颜色准确率 `99.7%–100%`，我们 `v3b_8000` 为 `99.4%`、`v3c_4000/FT_rmucNeg` 为 `98.4%`。
-  - **关键发现（统一口径 [eval_dualpose_full.py](tools/eval_dualpose_full.py)）**：`0` 张真图的 `v3b_8000` 在 **`ALL` 全小装甲综合 F1 (`0.6902`)** 上已反超 `SZU_Infantry_v8n` (`0.6876`) 与 `SZU_Infantry_v5n` (`0.6615`)；混淆矩阵证实 `no2` (`44.9%`) 与 `no4` (`39.2%`) 几乎零误分类（`GT 4 → pred 4: 68, 其他类: 0, no_det: 103`），短板是 `no2` (`66% <35px`) 与 `no4` (`53% <35px, 29% >45°`) 极难小目标/大侧角漏检（而非类别混淆）。
-- **差距总结与 Plan A 针对性设计**：
-  1. **关键点精度已对齐真实大数据开源模型**：0 张真图训练下，我们中位误差 `2.42–2.46 px` 与 `SZU_v8n` (`2.44 px`)、`HEBUST` (`2.47 px`) 持平。
-  2. **核心短板定位**：`<35px` 小目标召回 (`54.4–57.3%` vs `62.3–66.8%`)、`>45°` 大侧角 (`40.3–43.4%` vs `51.9–55.8%`)、`>110px` 蓝光大板域捷径回退 (`62.5%` vs `95.8–100%`)、`no2/no4` 召回偏低、以及空场 `FP/100` (`1.51–23.62` vs `0.00`)。
-  3. **Plan A + Scaling 改动**：在 `tools/pure_synth_v2.py` 增加 Track C（复用 `rmuc_neg_pool/images_train` 作为反事实正样本背景，彻底打破 RMUC 域捷径）、`tools/synth_3d_backfill.py` 新增 `bloom_boost`（近距 `>=90px` 强过曝/光晕增强）、支持 `tag=path:count` 精确负样本混配（RMUC Mode B + 公开真实非装甲背景 `neg_ext_coco`: `coco128` + `imagenette2-320`）、`no3` 降权至 `0.25` 并强化 `no2/no4/outpost` (`0.24/0.26/0.24`) 与 `<35px` / `>45°` 采样。
-- **本地留档**：`tmp/opensource_bench/summary.json`、`tmp/opensource_bench/box_convention_check.jpg`、`tmp/plan_a_eval/baselines_full.json`（远程 `eval_dualpose_full.py` 生成）。
 
 <!-- END_LATEST_LOG -->
 

@@ -8,9 +8,15 @@
 
 ### 2026-12-28：PureSynth v3b（去拉伸 + 小装甲无 1 号）与 Scaling（2k → 4k，8k 运行中）
 
-#### 5. Scaling 曲线
+#### 13. `PlanA2`（`8k → 16k`）、`ds_clean_val_full (3,022)` 基准、红蓝不对称根因与统一可视化（已完成，RTX 4090）
 
-![PureSynth v3b Scaling Curves](docs/assets/scaling_curves_v3b.png)
+![Overview: F1, mAP Progression & Empty-Field FP](results/figures/01_overview_f1_map_empty.png)
+
+![Recall Breakdown on ds_clean_val_full (3,022 imgs)](results/figures/02_recall_breakdown_3022.png)
+
+![Confusion Matrices & Red vs Blue Asymmetry](results/figures/03_color_asymmetry_and_cm.png)
+
+![Training Curves: PlanA vs PlanA2 8k/16k](results/figures/04_training_curves.png)
 
 #### 13. `PlanA2`（`8k → 16k`）、`ds_clean_val_full (3,022)` 基准、红蓝不对称根因与统一可视化（已完成，RTX 4090）
 

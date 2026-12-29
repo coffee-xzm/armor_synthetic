@@ -359,4 +359,12 @@
 - **结论与下一步**：
   1. `PlanA2_16000` 刷新 mAP、Precision、`ALL F1 (0.7714)` 与 `rmuc_val` 空场清零（`0.00`），`no2` 达 `72.8%` 反超 HEBUST 两版；但 `2×` 同分布数据 + `2,000` 负样本使置信度更保守，`@0.25` 下 `B4` / `>110px` 召回微降，同分布继续堆量边际收益已低。
   2. 下一轮最高收益单一改动：专治**蓝色灯条系统性弱于红色**——在 `tools/synth_3d_backfill.py` 为蓝色 (`col=1`) 灯条增强白芯过曝 + 蓝/紫光晕向白色数字区外溢染白，并适度上调蓝色采样权重（`55–60%`）。
-- **统一输出留档**：`results/unified_metrics.json`、`results/unified_metrics.csv`、`results/figures/01_overview_f1_map_empty.png`、`results/figures/02_recall_breakdown_3022.png`、`results/figures/03_color_asymmetry_and_cm.png`、`results/figures/04_training_curves.png`（源数据位于 `tmp/plan_a_eval/`）。
+- **统一输出留档**：`results/unified_metrics.json`、`results/unified_metrics.csv`（源数据位于 `tmp/plan_a_eval/`）。
+
+![Overview: F1, mAP Progression & Empty-Field FP](../results/figures/01_overview_f1_map_empty.png)
+
+![Recall Breakdown on ds_clean_val_full (3,022 imgs)](../results/figures/02_recall_breakdown_3022.png)
+
+![Confusion Matrices & Red vs Blue Asymmetry](../results/figures/03_color_asymmetry_and_cm.png)
+
+![Training Curves: PlanA vs PlanA2 8k/16k](../results/figures/04_training_curves.png)

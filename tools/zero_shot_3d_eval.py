@@ -47,8 +47,8 @@ EXP_ROOT = ROOT / "tmp/zs_3d_eval"
 XJTLU_DIR = ROOT / "data/xjtlu_2023/XJTLU_2023_Keypoints_ALL"
 
 XJTLU_TO_ULM = {
-    "R1": (0, 1), "R2": (0, 2), "R3": (0, 3), "R4": (0, 4), "RO": (0, 5), "RS": (0, 0),
-    "B1": (1, 1), "B2": (1, 2), "B3": (1, 3), "B4": (1, 4), "BO": (1, 5), "BS": (1, 0),
+    "R2": (0, 2), "R3": (0, 3), "R4": (0, 4), "RO": (0, 5), "RS": (0, 0),
+    "B2": (1, 2), "B3": (1, 3), "B4": (1, 4), "BO": (1, 5), "BS": (1, 0),
 }
 
 
@@ -78,6 +78,7 @@ def parse_xjtlu_all(lbl_path: Path, classes: list[str]):
             continue
         cname = classes[int(parts[0])]
         kpts = np.clip(np.array([float(x) for x in parts[5:13]], dtype=np.float64).reshape(4, 2), 0.0, 1.0)
+        kpts = s3d.canonicalize_armor_kpts(kpts)
         x0, y0 = kpts.min(axis=0)
         x1, y1 = kpts.max(axis=0)
         if x1 <= x0 or y1 <= y0:
@@ -235,11 +236,11 @@ def prepare(args):
             if diag < 22.0:
                 valid = False
                 break
-            pnp = s3d.solve_armor_pnp(kpts_px, w, h, is_large=False)
+            pnp = s3d.solve_armor_pnp(kpts_px, w, h)
             if pnp is None:
                 valid = False
                 break
-            res = s3d.erase_armor_with_platesynth(synth_eraser, erased, kpts_px, is_large=False)
+            res = s3d.erase_armor_with_platesynth(synth_eraser, erased, kpts_px)
             if res is None:
                 valid = False
                 break
@@ -355,8 +356,10 @@ def composite(args):
 
 def eval_real_b3r3(model, val_img_dir: Path, val_lbl_dir: Path, imgsz: int = 640) -> dict:
     tp, fp, fn = 0, 0, 0
-    kpt_errs = []
+    kpt_errs, kpt_nmes = [], []
+    canon_errs, canon_nmes = [], []
     pck2, pck5 = 0, 0
+    canon_pck2, canon_pck5 = 0, 0
 
     for lbl_p in sorted(val_lbl_dir.glob("*.txt")):
         lines = [l.strip().split() for l in lbl_p.read_text().splitlines() if l.strip()]
@@ -394,7 +397,7 @@ def eval_real_b3r3(model, val_img_dir: Path, val_lbl_dir: Path, imgsz: int = 640
             for gi, (_, gk_norm) in enumerate(gt_3):
                 if gi in matched_gt:
                     continue
-                gk_px = gk_norm * np.array([w, h])
+                gk_px = s3d.canonicalize_armor_kpts(gk_norm * np.array([w, h]))
                 c_dist = float(np.linalg.norm(pkxy.mean(axis=0) - gk_px.mean(axis=0)))
                 diag = float(np.linalg.norm(gk_px[2] - gk_px[0]))
                 if c_dist < max(25.0, diag * 0.45):
@@ -405,11 +408,24 @@ def eval_real_b3r3(model, val_img_dir: Path, val_lbl_dir: Path, imgsz: int = 640
             if best_i >= 0:
                 matched_gt.add(best_i)
                 tp += 1
-                kpt_errs.append(best_err)
-                if best_err <= 2.0:
+                gk_raw_px = gt_3[best_i][1] * np.array([w, h])
+                gk_c = s3d.canonicalize_armor_kpts(gk_raw_px)
+                pk_c = s3d.canonicalize_armor_kpts(pkxy)
+                diag_g = max(float(np.linalg.norm(gk_c[2] - gk_c[0])), 1e-6)
+                err_raw = float(np.linalg.norm(pkxy - gk_raw_px, axis=1).mean())
+                err_c = float(np.linalg.norm(pk_c - gk_c, axis=1).mean())
+                kpt_errs.append(err_raw)
+                kpt_nmes.append(err_raw / diag_g)
+                canon_errs.append(err_c)
+                canon_nmes.append(err_c / diag_g)
+                if err_raw <= 2.0:
                     pck2 += 1
-                if best_err <= 5.0:
+                if err_raw <= 5.0:
                     pck5 += 1
+                if err_c <= 2.0:
+                    canon_pck2 += 1
+                if err_c <= 5.0:
+                    canon_pck5 += 1
             else:
                 fp += 1
         fn += len(gt_3) - len(matched_gt)
@@ -425,8 +441,17 @@ def eval_real_b3r3(model, val_img_dir: Path, val_lbl_dir: Path, imgsz: int = 640
         "recall": round(rec, 4),
         "f1": round(f1, 4),
         "mean_kpt_err_px": round(float(np.mean(kpt_errs)), 2) if kpt_errs else 999.0,
+        "median_kpt_err_px": round(float(np.median(kpt_errs)), 2) if kpt_errs else 999.0,
         "pck2": round(pck2 / max(tp, 1), 4),
         "pck5": round(pck5 / max(tp, 1), 4),
+        "nme_mean_pct": round(float(np.mean(kpt_nmes) * 100), 2) if kpt_nmes else 999.0,
+        "nme_median_pct": round(float(np.median(kpt_nmes) * 100), 2) if kpt_nmes else 999.0,
+        "canon_mean_kpt_err_px": round(float(np.mean(canon_errs)), 2) if canon_errs else 999.0,
+        "canon_median_kpt_err_px": round(float(np.median(canon_errs)), 2) if canon_errs else 999.0,
+        "canon_pck2": round(canon_pck2 / max(tp, 1), 4),
+        "canon_pck5": round(canon_pck5 / max(tp, 1), 4),
+        "canon_nme_mean_pct": round(float(np.mean(canon_nmes) * 100), 2) if canon_nmes else 999.0,
+        "canon_nme_median_pct": round(float(np.median(canon_nmes) * 100), 2) if canon_nmes else 999.0,
     }
 
 

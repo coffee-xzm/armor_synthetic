@@ -1,29 +1,35 @@
-rm装甲板深度学习方法探索工作区
+## syn2real 探索
+尝试做已有数据集迁移下的合成数据zero shot或合成数据增强。在合成数据之外主要采用域随机化。
+希望能用合成数据省去人工标注成本，用合成真值避免标注误差，减少ood,应对难以采集数据的corner case……
 
-## Blender 小装甲板标注
+## current state
 
-`blender/armor_A_B1_red.blend` 中 `Part` 下的四个球形空物体按 `Armor.KP.TL → BL → BR → TR`（左上、左下、右下、右上）投影。两套工具的小装甲板 SVG 均为 557 × 516，左右锚点位于两边，纵坐标为 143.26、372.74。映射到 135 × 125 mm 贴纸正面后，点距为 135 × 55.59 mm。需要重置时在 Blender 中运行 `tools/place_armor_anchors.py` 并保存。
+<!-- BEGIN_LATEST_LOG -->
 
-```bash
-blender -b blender/armor_A_B1_red.blend --python-exit-code 1 -P tools/render_sim_batch.py -- --out tmp/sim --num 36
-```
+#### 11. 与深大 RobotPilots / 河北科大 Actor&Thinker 开源模型同口径对比（已完成，本地 CPU）
+- **评测脚本**：新增 [bench_opensource_models.py](tools/bench_opensource_models.py)（OpenVINO 跑 SZU，ONNXRuntime 跑 HEBUST），统一在 `ds_clean_val_763`（`760` 张 / `1,217` 小装甲 GT，其中 `no2=138, no3=500, no4=171, outpost=408`）与空场 `tmp/rmuc_neg_pool/images_val`（`199` 张）上同口径测评。
+- **关键框约定发现（已目视复核 [box_convention_check.jpg](tmp/opensource_bench/box_convention_check.jpg)）**：
+  - SZU `Infantry-v8n/v5n` 与本工程一致，均使用**灯条紧贴外接框**（如 `5015.jpg` `h/w=0.57` vs GT `0.51`, `IoU=0.86`）。
+  - HEBUST `praysky_*` 的 `box` 输出是**完整装甲板贴纸框**（如 `5015.jpg` `h/w=1.08`, 对紧贴框 `IoU=0.40`），直接用 `box` 匹配会把正确检出误判为漏检（`R=0.294`）。因此统一改用 **`boundingRect(4 kpts)`** 进行公平匹配（注：SZU/HEBUST 关键点标在灯条中心线，我们标在 `Armor.KP.*` 外边缘，大板 `>110px` 存在 `~2-3px` 系统性约定偏移）。
+- **同口径对比表（`@conf=0.25, IoU=0.5`）**：
 
-批量渲染期间临时旁路镜头畸变，以匹配相机投影。`images/` 为图片，`meta.json` 保留像素坐标；同名 TXT 使用左上原点归一化坐标，`labels_at/` 为 `颜色 类别 八个坐标`，`labels_rm/` 为 `八个坐标 类别 颜色`。当前贴纸固定为小装甲 3 号，蓝 0、红 1。
+| 模型 | 训练数据 | `B3/R3` P / R / F1 | `FP_other / FP_bg` | `KptErr` (均/中位 px) | `PCK@5 / NME` 中位 | `<35px` | `>110px` | `>45°` | `ALL` F1 (`2 / 3 / 4 / 5`) | 空场 `FP/100` (`@0.25 / @0.50`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `SZU_Infantry_v5n` (`640×640`) | 真实大数据 | `0.7197 / 0.6780 / 0.6982` | `21 / 111` | **`3.27 / 2.30`** | `82.9% / 6.21%` | `58.5%` | `91.7%` | `49.6%` | `0.6615` (`63.0 / 67.8 / 72.5 / 76.0%`) | `11.06 / 8.04` |
+| `SZU_Infantry_v8n` (`480×640`) | 真实 `1.8w` | `0.7449 / 0.7360 / 0.7404` | `15 / 111` | `3.76 / 2.44` | `80.4% / 6.90%` | `62.3%` | `95.8%` | **`55.8%`** | `0.6876` (`60.1 / 73.6 / 73.7 / 62.5%`) | `0.50 / 0.00` |
+| `HEBUST_C2PSA_e2e` (`640×640`) | 真实大数据 | **`0.7856`** `/ 0.7400 / 0.7621` | **`10 / 91`** | `3.45 / 2.47` | **`83.8% / 5.99%`** | `63.3%` | **`100.0%`** | `46.5%` | **`0.7359`** (`54.3 / 74.0 / 76.0 /` **`94.4%`**) | `0.50 / 0.00` |
+| `HEBUST_CoordAtt_nms` (`640×640`) | 真实大数据 | `0.7828 /` **`0.7640 / 0.7733`** | `11 / 95` | `3.64 / 2.47` | `80.6% / 6.29%` | **`66.8%`** | **`100.0%`** | `51.9%` | `0.7286` (`55.1 / 76.4 / 77.2 / 91.7%`) | **`0.00 / 0.00`** |
+| 我们 `v3b_8000` (纯合成 8k) | `0` 张真图 | `0.6340 / 0.6720 / 0.6524` | `10 / 184` | `4.45 / 2.75` | `79.5% / 7.13%` | `57.3%` | `97.9%` | `40.3%` | `0.6902` (`44.9 / 67.2 / 39.2 / 90.0%`) | `23.62 / 6.03` |
+| 我们 `v3c_4000` (纯合成 4k) | `0` 张真图 | `0.6015 / 0.6340 / 0.6173` | `17 / 193` | `3.85 / 2.46` | `81.1% / 6.86%` | `54.4%` | `72.9%` | `40.3%` | `0.6626` (`41.3 / 63.4 / 46.2 / 86.8%`) | `18.09 / 9.55` |
+| 我们 `FT_rmucNeg` (4k+600 Mode B) | `0` 张真图 | `0.6327 / 0.6340 / 0.6334` | `14 / 170` | `3.86 / 2.42` | `82.0% / 6.84%` | `55.7%` | `62.5%` | `43.4%` | `0.6787` (`42.0 / 63.4 / 43.3 / 87.7%`) | `2.01 / 1.51` |
 
-## 统一图片识别脚本
+  - 注：`@conf=0.50` 下 `SZU_v8n` `B3/R3 F1=0.7411` (`P=0.7751, R=0.7100`)，`HEBUST_C2PSA` `F1=0.7611` (`P=0.8282, R=0.7040`)，`HEBUST_CoordAtt` `F1=0.7500` (`P=0.8214, R=0.6900`)。开源模型颜色准确率 `99.7%–100%`，我们 `v3b_8000` 为 `99.4%`、`v3c_4000/FT_rmucNeg` 为 `98.4%`。
+  - **关键发现（统一口径 [eval_dualpose_full.py](tools/eval_dualpose_full.py)）**：`0` 张真图的 `v3b_8000` 在 **`ALL` 全小装甲综合 F1 (`0.6902`)** 上已反超 `SZU_Infantry_v8n` (`0.6876`) 与 `SZU_Infantry_v5n` (`0.6615`)；混淆矩阵证实 `no2` (`44.9%`) 与 `no4` (`39.2%`) 几乎零误分类（`GT 4 → pred 4: 68, 其他类: 0, no_det: 103`），短板是 `no2` (`66% <35px`) 与 `no4` (`53% <35px, 29% >45°`) 极难小目标/大侧角漏检（而非类别混淆）。
+- **差距总结与 Plan A 针对性设计**：
+  1. **关键点精度已对齐真实大数据开源模型**：0 张真图训练下，我们中位误差 `2.42–2.46 px` 与 `SZU_v8n` (`2.44 px`)、`HEBUST` (`2.47 px`) 持平。
+  2. **核心短板定位**：`<35px` 小目标召回 (`54.4–57.3%` vs `62.3–66.8%`)、`>45°` 大侧角 (`40.3–43.4%` vs `51.9–55.8%`)、`>110px` 蓝光大板域捷径回退 (`62.5%` vs `95.8–100%`)、`no2/no4` 召回偏低、以及空场 `FP/100` (`1.51–23.62` vs `0.00`)。
+  3. **Plan A + Scaling 改动**：在 `tools/pure_synth_v2.py` 增加 Track C（复用 `rmuc_neg_pool/images_train` 作为反事实正样本背景，彻底打破 RMUC 域捷径）、`tools/synth_3d_backfill.py` 新增 `bloom_boost`（近距 `>=90px` 强过曝/光晕增强）、支持 `tag=path:count` 精确负样本混配（RMUC Mode B + 公开真实非装甲背景 `neg_ext_coco`: `coco128` + `imagenette2-320`）、`no3` 降权至 `0.25` 并强化 `no2/no4/outpost` (`0.24/0.26/0.24`) 与 `<35px` / `>45°` 采样。
+- **本地留档**：`tmp/opensource_bench/summary.json`、`tmp/opensource_bench/box_convention_check.jpg`、`tmp/plan_a_eval/baselines_full.json`（远程 `eval_dualpose_full.py` 生成）。
 
-`tools/recognize_all.py` 会用 thirdparty 中的全部 9 个模型对任意图片跑推理并输出可视化结果：
+<!-- END_LATEST_LOG -->
 
-```bash
-# 依赖（一次性）
-pip install onnxruntime "numpy<2" openvino
-
-# 单张图片 / 整个目录
-python3 tools/recognize_all.py /path/to/image.jpg --out outputs/my_test
-python3 tools/recognize_all.py /path/to/images_dir --out outputs/my_test
-
-# 只跑部分模型 / 覆盖置信度阈值
-python3 tools/recognize_all.py img.jpg --models armor-ulm-640,nn-v8n-armor --conf 0.4
-```
-
-输出：`<out>/<图片名>/<模型key>.jpg`、`<out>/<图片名>/grid.jpg`（全部模型对比）、`<out>/summary.json`（像素坐标检测结果与耗时）。

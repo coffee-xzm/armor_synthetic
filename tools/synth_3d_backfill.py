@@ -26,10 +26,56 @@ sys.path.insert(0, str(ROOT / "thirdparty" / "ArmorDatasetConverter"))
 from armor.homography import plane_corners, solve_homography  # noqa: E402
 from armor.synth import PlateSynth  # noqa: E402
 
-# 与 blender/armor_A_B1_red.blend 中 Part 外灯罩精确一致的物理尺寸 (米)
-DIFFUSER_W = 0.1258
-DIFFUSER_H = 0.0596
-LARGE_ARMOR_W = 0.2250
+# 与 blender/armor_A_B1_red.blend 中 4 个 Armor.KP.* 空物体精确一致的物理尺寸 (米，仅小装甲板)
+ARMOR_KP_W = 0.135000
+ARMOR_KP_H = 0.055591
+
+# XJTLU 数据集中已知的 1 号与大装甲板帧号区间 (来自 readme.txt)
+SKIP_ID_RANGES = ((2597, 2948), (3181, 3599))
+
+
+def is_skip_frame_id(stem: str) -> bool:
+    if not stem.isdigit():
+        return False
+    fid = int(stem)
+    return any(lo <= fid <= hi for lo, hi in SKIP_ID_RANGES)
+
+
+def canonicalize_armor_kpts(kpts: np.ndarray) -> np.ndarray:
+    """将任意顺序的 4 个装甲板角点规范化为标准逆时针 [lt, lb, rb, rt]（图像系 x 向右、y 向下）。"""
+    pts = np.asarray(kpts, dtype=np.float64).reshape(4, 2)
+    center = pts.mean(axis=0)
+    angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
+    ring = pts[np.argsort(-angles)]
+
+    def horiz_ratio(i: int, j: int, k: int, l: int) -> float:
+        e1 = ring[j] - ring[i]
+        e2 = ring[l] - ring[k]
+        num = abs(float(e1[0])) + abs(float(e2[0]))
+        den = float(np.linalg.norm(e1)) + float(np.linalg.norm(e2))
+        return num / max(den, 1e-6)
+
+    if horiz_ratio(0, 1, 2, 3) <= horiz_ratio(1, 2, 3, 0):
+        idx_a, idx_b = (0, 1), (2, 3)
+    else:
+        idx_a, idx_b = (1, 2), (3, 0)
+
+    if ring[list(idx_a), 0].mean() <= ring[list(idx_b), 0].mean():
+        left_idx = idx_a
+    else:
+        left_idx = idx_b
+
+    lt_pos = left_idx[0] if ring[left_idx[0], 1] <= ring[left_idx[1], 1] else left_idx[1]
+    order = [(lt_pos + k) % 4 for k in range(4)]
+    return ring[order]
+
+
+def armor_aspect_ratio(kpts_px: np.ndarray) -> float:
+    """计算 4 角点 (lt, lb, rb, rt) 的宽高比 w/h。"""
+    k = canonicalize_armor_kpts(kpts_px)
+    w_px = 0.5 * (np.linalg.norm(k[3] - k[0]) + np.linalg.norm(k[2] - k[1]))
+    h_px = 0.5 * (np.linalg.norm(k[1] - k[0]) + np.linalg.norm(k[2] - k[3]))
+    return float(w_px / max(h_px, 1e-6))
 
 
 def parse_xjtlu_label(lbl_path: Path, classes: list[str]) -> list[dict]:
@@ -41,6 +87,7 @@ def parse_xjtlu_label(lbl_path: Path, classes: list[str]) -> list[dict]:
         cid = int(parts[0])
         cname = classes[cid]
         kpts = np.array([float(x) for x in parts[5:13]], dtype=np.float64).reshape(4, 2)
+        kpts = canonicalize_armor_kpts(kpts)
         objs.append({"class": cname, "kpts_norm": kpts})
     return objs
 
@@ -54,13 +101,13 @@ def estimate_camera_intrinsics(w: int, h: int) -> tuple[float, float, float, flo
     return fx, fy, cx, cy
 
 
-def solve_armor_pnp(kpts_px: np.ndarray, w: int, h: int, is_large: bool) -> dict | None:
-    """用 4 角点 (lt, lb, rb, rt) 求解装甲板 6-DoF 位姿 (OpenCV 相机坐标系)。"""
+def solve_armor_pnp(kpts_px: np.ndarray, w: int, h: int) -> dict | None:
+    """用 4 角点 (lt, lb, rb, rt) 求解小装甲板 6-DoF 位姿 (OpenCV 相机坐标系)。"""
     fx, fy, cx, cy = estimate_camera_intrinsics(w, h)
     K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
 
-    hw = (LARGE_ARMOR_W if is_large else DIFFUSER_W) * 0.5
-    hh = DIFFUSER_H * 0.5
+    hw = ARMOR_KP_W * 0.5
+    hh = ARMOR_KP_H * 0.5
     # Armor Frame: +X 右, +Y 下, +Z 指向装甲板背面
     obj_pts = np.array(
         [
@@ -71,7 +118,7 @@ def solve_armor_pnp(kpts_px: np.ndarray, w: int, h: int, is_large: bool) -> dict
         ],
         dtype=np.float64,
     )
-    img_pts = kpts_px.astype(np.float64).reshape(4, 2)
+    img_pts = canonicalize_armor_kpts(kpts_px)
 
     ok, rvec, tvec = cv2.solvePnP(obj_pts, img_pts, K, None, flags=cv2.SOLVEPNP_IPPE)
     if not ok:
@@ -177,31 +224,164 @@ def estimate_optical_seeds(img: np.ndarray, kpts_px: np.ndarray, sample_stats: d
     }
 
 
-def erase_armor_with_platesynth(synth: PlateSynth, img: np.ndarray, kpts_px: np.ndarray, is_large: bool) -> tuple[np.ndarray, dict] | None:
-    """复用 ArmorDatasetConverter 的 _sample + _fill 擦除原装甲板，返回擦除后的背景和暗区统计。"""
-    spec_key = "large" if is_large else "small"
-    spec = synth.config["plate_types"][spec_key]
-    orig_w = float(spec["size"]["width"])
-    orig_h = float(spec["size"]["height"])
+def _compute_ring_dark_stats(img: np.ndarray, quad_px: np.ndarray) -> dict:
+    """当 PlateSynth 采样失败时，从目标外扩暗区环带估计兜底色彩均值与方差。"""
+    h, w = img.shape[:2]
+    x0, y0 = np.maximum(np.floor(quad_px.min(axis=0)).astype(int) - 18, 0)
+    x1, y1 = np.minimum(np.ceil(quad_px.max(axis=0)).astype(int) + 18, [w, h])
+    roi = img[y0:y1, x0:x1]
+    if roi.size == 0:
+        return {"mean": [20.0, 20.0, 20.0], "var": [16.0, 16.0, 16.0]}
+    mask = np.zeros(roi.shape[:2], dtype=np.uint8)
+    cv2.fillConvexPoly(mask, np.round(quad_px - np.array([x0, y0])).astype(np.int32), 255)
+    ring = roi[mask == 0]
+    if ring.shape[0] < 16:
+        ring = roi.reshape(-1, 3)
+    luma = ring.mean(axis=1)
+    cutoff = np.percentile(luma, 50)
+    dark = ring[luma <= cutoff]
+    if dark.shape[0] < 8:
+        dark = ring
+    return {
+        "mean": [float(x) for x in dark.mean(axis=0)],
+        "var": [float(max(v, 4.0)) for v in dark.var(axis=0)],
+    }
+
+
+def erase_armor_with_platesynth(
+    synth: PlateSynth,
+    img: np.ndarray,
+    kpts_px: np.ndarray,
+    fill_w: float = 0.184,
+    fill_h: float = 0.156,
+) -> tuple[np.ndarray, dict] | None:
+    """复用 PlateSynth 采样统计，并用扩框多尺度 Inpaint 无伪影擦除完整小装甲板外壳与数字。"""
+    spec = synth.config["plate_types"]["small"]
     samp_w = float(spec["sample"]["width"])
     samp_h = float(spec["sample"]["height"])
-    fill_w = float(spec["fill"]["width"])
-    fill_h = float(spec["fill"]["height"])
+    orig_w = ARMOR_KP_W
+    orig_h = ARMOR_KP_H
 
-    H = solve_homography(plane_corners(orig_w * 0.5, orig_h * 0.5), kpts_px.astype(np.float64))
-    w_px = 0.5 * (np.linalg.norm(kpts_px[3] - kpts_px[0]) + np.linalg.norm(kpts_px[2] - kpts_px[1]))
-    h_px = 0.5 * (np.linalg.norm(kpts_px[1] - kpts_px[0]) + np.linalg.norm(kpts_px[2] - kpts_px[3]))
+    k_canon = canonicalize_armor_kpts(kpts_px)
+    H = solve_homography(plane_corners(orig_w * 0.5, orig_h * 0.5), k_canon)
+    w_px = 0.5 * (np.linalg.norm(k_canon[3] - k_canon[0]) + np.linalg.norm(k_canon[2] - k_canon[1]))
+    h_px = 0.5 * (np.linalg.norm(k_canon[1] - k_canon[0]) + np.linalg.norm(k_canon[2] - k_canon[3]))
+    if w_px < 4.0 or h_px < 2.0:
+        return None
     ppm_w = float(w_px) / orig_w
     ppm_h = float(h_px) / orig_h
     sample_target = synth._target(H, ppm_w, ppm_h, samp_w, samp_h)
-    fill_target = synth._target(H, ppm_w, ppm_h, fill_w, fill_h)
+    fill_target = cv2.perspectiveTransform(
+        plane_corners(fill_w * 0.5, fill_h * 0.5).reshape(1, 4, 2).astype(np.float64),
+        H,
+    ).reshape(4, 2)
 
     stats = synth._sample(img, sample_target)
-    if stats is None:
+    if stats is None or not np.isfinite(stats["mean"]).all():
+        stats = _compute_ring_dark_stats(img, fill_target)
+
+    # 小目标易出现运动模糊拖影溢出灯条外缘，适当加宽水平擦除框
+    w_px_est = float(w_px)
+    if w_px_est < 60.0 and fill_w < 0.205:
+        fill_w = 0.208
+        fill_h = max(fill_h, 0.168)
+        fill_target = cv2.perspectiveTransform(
+            plane_corners(fill_w * 0.5, fill_h * 0.5).reshape(1, 4, 2).astype(np.float64),
+            H,
+        ).reshape(4, 2)
+
+    # 在紧密 ROI 内执行扩框低频暗区修复，消除斜向拉伸条纹与数字上下缘残留
+    h, w = img.shape[:2]
+    fx0, fy0 = fill_target.min(axis=0)
+    fx1, fy1 = fill_target.max(axis=0)
+    span = max(fx1 - fx0, fy1 - fy0, 16.0)
+    pad = int(np.clip(span * 0.28, 10, 64))
+    rx0 = max(0, int(math.floor(fx0)) - pad)
+    ry0 = max(0, int(math.floor(fy0)) - pad)
+    rx1 = min(w, int(math.ceil(fx1)) + pad)
+    ry1 = min(h, int(math.ceil(fy1)) + pad)
+    if rx1 <= rx0 + 2 or ry1 <= ry0 + 2:
         return None
 
+    roi = img[ry0:ry1, rx0:rx1]
+    rh, rw = roi.shape[:2]
+    mask = np.zeros((rh, rw), dtype=np.uint8)
+    poly = np.round(fill_target - np.array([rx0, ry0], dtype=np.float64)).astype(np.int32)
+    cv2.fillConvexPoly(mask, poly, 255)
+    if int(mask.sum()) == 0:
+        return img.copy(), stats
+
+    dil_k = max(3, int(round(span * 0.03)) | 1)
+    mask_dil = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_k, dil_k)))
+
+    # 基于外扩暗区环带估计底色（避开 PlateSynth._sample 在小/糊装甲板上误采白数字/灯条高光）
+    ring_k = max(9, int(round(span * 0.24)) | 1)
+    ring_outer = cv2.dilate(mask_dil, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ring_k, ring_k)))
+    ring_mask = (ring_outer > 0) & (mask_dil == 0)
+    ring_px = roi[ring_mask].astype(np.float32)
+    sample_bgr = np.clip(np.asarray(stats["mean"], dtype=np.float32), 0.0, 255.0)
+    base_bgr = sample_bgr
+    ring_hi = float(base_bgr.mean()) + 20.0
+    if ring_px.shape[0] >= 24:
+        luma = ring_px.mean(axis=1)
+        lo_cut = float(np.percentile(luma, 5))
+        hi_cut = float(np.percentile(luma, 45))
+        dark_ring = ring_px[(luma >= lo_cut) & (luma <= hi_cut)]
+        if dark_ring.shape[0] >= 10:
+            ring_med = np.median(dark_ring, axis=0)
+            ring_var = np.maximum(np.var(dark_ring, axis=0), 4.0)
+            base_bgr = ring_med
+            # 若 PlateSynth 采样明显过亮（落入数字/光晕），用暗区环带统计兜底
+            if float(sample_bgr.mean()) > float(ring_med.mean()) + 22.0:
+                stats = {
+                    "mean": [float(x) for x in ring_med],
+                    "var": [float(v) for v in ring_var],
+                }
+        ring_hi = float(np.percentile(luma, 60))
+
+    # 先将掩码内与周围高光像素替换为暗区底色，再用归一化高斯卷积平滑过渡（避免 X 形伪影或红/橙溢色）
+    roi_f = roi.astype(np.float32)
+    roi_luma = roi_f.mean(axis=2)
+    valid_mask = (mask_dil == 0) & (roi_luma <= max(ring_hi, float(base_bgr.mean()) + 16.0))
+    pre_fill = roi_f.copy()
+    pre_fill[~valid_mask] = base_bgr
+
+    max_dim = max(rh, rw)
+    if max_dim > 160:
+        sc = 160.0 / float(max_dim)
+        sw = max(8, int(round(rw * sc)))
+        sh = max(8, int(round(rh * sc)))
+        pf_s = cv2.resize(pre_fill, (sw, sh), interpolation=cv2.INTER_AREA)
+        mk_s = cv2.resize(valid_mask.astype(np.float32), (sw, sh), interpolation=cv2.INTER_AREA)
+        k_s = max(7, int(round(max(sw, sh) * 0.24)) | 1)
+        num = cv2.GaussianBlur(pf_s * mk_s[:, :, None], (k_s, k_s), 0.0)
+        den = cv2.GaussianBlur(mk_s, (k_s, k_s), 0.0)[:, :, None]
+        bg_s = np.where(den > 1e-4, num / np.maximum(den, 1e-4), base_bgr.reshape(1, 1, 3))
+        bg_smooth = cv2.resize(bg_s, (rw, rh), interpolation=cv2.INTER_LINEAR)
+    else:
+        mk_f = valid_mask.astype(np.float32)
+        k_f = max(7, int(round(span * 0.28)) | 1)
+        num = cv2.GaussianBlur(pre_fill * mk_f[:, :, None], (k_f, k_f), 0.0)
+        den = cv2.GaussianBlur(mk_f, (k_f, k_f), 0.0)[:, :, None]
+        bg_smooth = np.where(den > 1e-4, num / np.maximum(den, 1e-4), base_bgr.reshape(1, 1, 3))
+
+    # 小目标多用平滑邻域渐变避免出现方形贴片，大目标保留更多暗区中值压制发光光晕
+    w_base = 0.25 if span < 80.0 else 0.45
+    inpainted = w_base * base_bgr.reshape(1, 1, 3) + (1.0 - w_base) * bg_smooth
+
+    # 匹配外围暗区传感器噪点，避免修复块过于光滑
+    noise_std = np.clip(np.sqrt(np.maximum(np.asarray(stats["var"], dtype=np.float32), 1.0)) * 0.40, 0.8, 4.5)
+    seed_val = int(round(abs(float(k_canon[0, 0]) * 13.0 + float(k_canon[0, 1]) * 31.0))) & 0x7FFFFFFF
+    local_rng = np.random.default_rng(seed_val)
+    noise = local_rng.normal(0.0, noise_std, size=inpainted.shape).astype(np.float32)
+    fill_f = np.clip(inpainted + noise, 0.0, 255.0)
+
+    # 掩码核心区已由 mask_dil 扩出，直接用柔和羽化过渡消除双层折痕感
+    feather_k = max(5, int(round(span * 0.10)) | 1)
+    alpha = cv2.GaussianBlur(mask_dil.astype(np.float32) / 255.0, (feather_k, feather_k), 0.0)[:, :, None]
     out = img.copy()
-    synth._fill(out, fill_target, stats)
+    blended = roi_f * (1.0 - alpha) + fill_f * alpha
+    out[ry0:ry1, rx0:rx1] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
     return out, stats
 
 
@@ -214,11 +394,12 @@ def prepare_seeds(args):
     classes = (xjtlu_dir / "classes.txt").read_text().splitlines()
     rng = random.Random(args.seed)
 
-    # 仅挑选不含 B3/R3 的真实 XJTLU 图作为背景供体，防止数据泄漏
-    small_only = not getattr(args, "allow_large", False)
+    # 仅挑选不含 B3/R3、不含 1 号 (B1/R1) 且非大装甲板帧的小装甲板真实图作为背景供体
     off_prob = float(getattr(args, "off_prob", 0.10))
     donors = []
     for lbl_p in sorted((xjtlu_dir / "labels").glob("*.txt")):
+        if is_skip_frame_id(lbl_p.stem):
+            continue
         img_p = xjtlu_dir / "images" / f"{lbl_p.stem}.jpg"
         if not img_p.exists():
             continue
@@ -226,9 +407,7 @@ def prepare_seeds(args):
         if not objs:
             continue
         cnames = {o["class"] for o in objs}
-        if "B3" in cnames or "R3" in cnames:
-            continue
-        if small_only and ("B1" in cnames or "R1" in cnames):
+        if "B3" in cnames or "R3" in cnames or "B1" in cnames or "R1" in cnames:
             continue
         donors.append((img_p, objs))
 
@@ -258,13 +437,15 @@ def prepare_seeds(args):
             if diag < 22.0:
                 valid_frame = False
                 break
-            is_large = obj["class"] in ("B1", "R1")
-            pnp = solve_armor_pnp(kpts_px, w, h, is_large=is_large)
+            if armor_aspect_ratio(kpts_px) > 3.0:
+                valid_frame = False
+                break
+            pnp = solve_armor_pnp(kpts_px, w, h)
             if pnp is None:
                 valid_frame = False
                 break
 
-            res = erase_armor_with_platesynth(synth, erased, kpts_px, is_large=is_large)
+            res = erase_armor_with_platesynth(synth, erased, kpts_px)
             if res is None:
                 valid_frame = False
                 break
@@ -363,6 +544,34 @@ def _degrade_fg_v3(
     return fg_bgr, np.clip(alpha, 0.0, 1.0)
 
 
+def _degrade_fg_v3b(
+    fg_bgr: np.ndarray,
+    alpha: np.ndarray,
+    armor_diag: float,
+    base_sigma: float,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """v3b 去拉伸版：无缩放回放、无方向性拉糊，保护灯条特征，仅用清晰/轻中度各向同性模糊做随机化。"""
+    # 55% 清晰（锐利灯条+数字），30% 轻模糊，15% 中度模糊（肉眼可分辨清晰/模糊差异且灯条与数字仍清晰可辨）
+    r = rng.random()
+    if r < 0.55:
+        sigma = float(np.clip(base_sigma * rng.uniform(0.55, 0.90), 0.15, 0.55))
+    elif r < 0.85:
+        sigma = float(rng.uniform(0.55, 0.90))
+    else:
+        sigma = float(rng.uniform(0.90, 1.25))
+
+    # 仅对极小目标做上限保护（绝不随大目标 diag 放大，避免抹除灯条宽度特征）
+    size_cap = max(0.70, float(armor_diag) * 0.022)
+    sigma = min(sigma, size_cap)
+
+    if sigma > 0.15:
+        fg_bgr = cv2.GaussianBlur(fg_bgr, (0, 0), sigmaX=sigma)
+        alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=max(sigma * 0.65, 0.35))
+
+    return fg_bgr, np.clip(alpha, 0.0, 1.0)
+
+
 def post_composite_degrade_v3(
     comp_bgr: np.ndarray,
     rng: np.random.Generator,
@@ -390,8 +599,61 @@ def composite_single_frame(
     rng: np.random.Generator,
     gt_kpts_norm: list | None = None,
     degrade_v3: bool = False,
+    degrade_v3b: bool = False,
+    crop: dict | None = None,
+    bloom_boost: bool = False,
 ) -> np.ndarray:
     """将 Blender 透明背景 RGBA 渲染图经相机 ISP 随机化（白平衡/黑电平/HDR白芯Bloom/色散/PSF/噪声）合成到背景帧。"""
+    if crop is not None:
+        full_h, full_w = bg_bgr.shape[:2]
+        cx = int(crop["x"])
+        cy = int(crop["y"])
+        cw = int(crop["w"])
+        ch = int(crop["h"])
+        fg_h, fg_w = fg_rgba.shape[:2]
+        if fg_h != ch or fg_w != cw:
+            cw, ch = fg_w, fg_h
+        pad = 16
+        rx0 = max(0, cx - pad)
+        ry0 = max(0, cy - pad)
+        rx1 = min(full_w, cx + cw + pad)
+        ry1 = min(full_h, cy + ch + pad)
+        rw, rh = rx1 - rx0, ry1 - ry0
+        if rw <= 0 or rh <= 0:
+            return bg_bgr
+        roi_bg = bg_bgr[ry0:ry1, rx0:rx1]
+        roi_fg = np.zeros((rh, rw, 4), dtype=fg_rgba.dtype)
+        dx0 = max(rx0, cx)
+        dy0 = max(ry0, cy)
+        dx1 = min(rx1, cx + cw)
+        dy1 = min(ry1, cy + ch)
+        if dx1 <= dx0 or dy1 <= dy0:
+            return bg_bgr
+        roi_fg[dy0 - ry0 : dy1 - ry0, dx0 - rx0 : dx1 - rx0] = fg_rgba[
+            dy0 - cy : dy1 - cy, dx0 - cx : dx1 - cx
+        ]
+        roi_kpts = None
+        if gt_kpts_norm is not None and len(gt_kpts_norm) == 4:
+            roi_kpts = [
+                [(float(p[0]) * full_w - rx0) / float(rw), (float(p[1]) * full_h - ry0) / float(rh)]
+                for p in gt_kpts_norm
+            ]
+        roi_comp = composite_single_frame(
+            roi_bg,
+            roi_fg,
+            optical,
+            target_color,
+            rng,
+            gt_kpts_norm=roi_kpts,
+            degrade_v3=degrade_v3,
+            degrade_v3b=degrade_v3b,
+            crop=None,
+            bloom_boost=bloom_boost,
+        )
+        out = bg_bgr.copy()
+        out[ry0:ry1, rx0:rx1] = roi_comp
+        return out
+
     h, w = bg_bgr.shape[:2]
     fg_bgr = fg_rgba[:, :, :3].astype(np.float32)
     alpha = fg_rgba[:, :, 3].astype(np.float32) / 255.0
@@ -452,15 +714,20 @@ def composite_single_frame(
             tint_bgr = np.array([1.0, 0.34, 0.08], dtype=np.float32)
 
         led_core = np.clip((led_ch - 140.0) / 115.0, 0.0, 1.5) * alpha * led_spatial_mask
-        white_boost = float(rng.uniform(45.0, 130.0))
+        if bloom_boost:
+            white_boost = float(rng.uniform(95.0, 190.0))
+        else:
+            white_boost = float(rng.uniform(45.0, 130.0))
         fg_bgr = fg_bgr + (led_core ** 1.3)[..., None] * white_boost
 
         halo_sigma = float(np.clip(armor_diag * rng.uniform(0.040, 0.072), 1.6, 10.5))
+        if bloom_boost:
+            halo_sigma = float(np.clip(halo_sigma * rng.uniform(1.15, 1.55), 2.5, 16.0))
         led_intensity = np.clip(led_ch - 130.0, 0.0, 255.0) * alpha * led_spatial_mask
         led_colored = led_intensity[..., None] * tint_bgr[None, None, :]
         bloom_tight = cv2.GaussianBlur(led_colored, (0, 0), sigmaX=halo_sigma * 0.55)
         bloom_wide = cv2.GaussianBlur(led_colored, (0, 0), sigmaX=halo_sigma * 1.85)
-        bloom_gain = float(rng.uniform(0.85, 1.50))
+        bloom_gain = float(rng.uniform(1.30, 2.15)) if bloom_boost else float(rng.uniform(0.85, 1.50))
         bloom = (bloom_tight * 0.90 + bloom_wide * 0.45) * bloom_gain
 
     # 5. 轻微镜头红/蓝通道色散 (Chromatic Aberration)
@@ -473,8 +740,10 @@ def composite_single_frame(
         fg_bgr[:, :, 2] = cv2.warpAffine(fg_bgr[:, :, 2], M_r, (w, h), borderMode=cv2.BORDER_REPLICATE)
         fg_bgr[:, :, 0] = cv2.warpAffine(fg_bgr[:, :, 0], M_b, (w, h), borderMode=cv2.BORDER_REPLICATE)
 
-    # 6. 镜头 PSF 模糊与边缘柔和羽化 (v3 启用方向性运动模糊 + 散焦 + 低清缩放退化)
-    if degrade_v3:
+    # 6. 镜头 PSF 模糊与边缘柔和羽化 (v3 启用三重叠加退化；v3b 去拉伸，仅用清晰/轻中度模糊随机化)
+    if degrade_v3b:
+        fg_bgr, alpha = _degrade_fg_v3b(fg_bgr, alpha, armor_diag, float(optical["blur_sigma"]), rng)
+    elif degrade_v3:
         fg_bgr, alpha = _degrade_fg_v3(fg_bgr, alpha, armor_diag, float(optical["blur_sigma"]), rng)
     else:
         blur_sigma = float(optical["blur_sigma"]) * float(rng.uniform(0.85, 1.30))
@@ -490,7 +759,7 @@ def composite_single_frame(
 
     # 8. Alpha 混合 + Contact Shadow (AO) + 边缘色彩溢出 + Additive Bloom
     bg_f = bg_bgr.astype(np.float32)
-    if degrade_v3:
+    if degrade_v3 or degrade_v3b:
         # 8a. 装甲板外圈轻微接触阴影 (Contact Shadow / AO)，让板子“嵌进”底盘而非浮在表面
         ao_sigma = float(np.clip(armor_diag * rng.uniform(0.035, 0.085), 1.5, 9.0))
         ao_halo = np.clip(cv2.GaussianBlur(alpha, (0, 0), sigmaX=ao_sigma) - alpha, 0.0, 1.0)
@@ -533,6 +802,7 @@ def composite_all(args):
                 armor["target_color"],
                 rng,
                 gt_kpts_norm=armor.get("gt_kpts_norm"),
+                crop=armor.get("crop"),
             )
 
         out_path = comp_dir / f"bf3d_{item['id']}.jpg"
@@ -580,7 +850,6 @@ def main():
     p_prep.add_argument("--num", type=int, default=60)
     p_prep.add_argument("--seed", type=int, default=42)
     p_prep.add_argument("--off-prob", type=float, default=0.10, help="装甲板不发光(熄灭灰灯)概率")
-    p_prep.add_argument("--allow-large", action="store_true", help="是否允许大装甲板供体")
 
     p_comp = sub.add_parser("composite")
     p_comp.add_argument("--out", type=str, default=str(ROOT / "tmp/backfill_3d_check"))

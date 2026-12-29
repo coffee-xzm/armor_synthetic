@@ -44,8 +44,8 @@ XJTLU_DIR = ROOT / "data/xjtlu_2023/XJTLU_2023_Keypoints_ALL"
 SEEDS_2D_DIR = ROOT / "tmp/blender_seeds_3"
 
 XJTLU_TO_ULM = {
-    "R1": (0, 1), "R2": (0, 2), "R3": (0, 3), "R4": (0, 4), "RO": (0, 5), "RS": (0, 0),
-    "B1": (1, 1), "B2": (1, 2), "B3": (1, 3), "B4": (1, 4), "BO": (1, 5), "BS": (1, 0),
+    "R2": (0, 2), "R3": (0, 3), "R4": (0, 4), "RO": (0, 5), "RS": (0, 0),
+    "B2": (1, 2), "B3": (1, 3), "B4": (1, 4), "BO": (1, 5), "BS": (1, 0),
 }
 
 
@@ -227,12 +227,14 @@ def prepare(args):
             if diag < 22.0:
                 valid_3d = False
                 break
-            is_large = cname in ("B1", "R1")
-            pnp = s3d.solve_armor_pnp(kpts_px, w, h, is_large=is_large)
+            if cname in ("B1", "R1") or s3d.armor_aspect_ratio(kpts_px) > 3.0:
+                valid_3d = False
+                break
+            pnp = s3d.solve_armor_pnp(kpts_px, w, h)
             if pnp is None:
                 valid_3d = False
                 break
-            res = s3d.erase_armor_with_platesynth(synth_eraser, erased, kpts_px, is_large=is_large)
+            res = s3d.erase_armor_with_platesynth(synth_eraser, erased, kpts_px)
             if res is None:
                 valid_3d = False
                 break

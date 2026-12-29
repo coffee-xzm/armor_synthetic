@@ -50,10 +50,10 @@ XJTLU_DIR = ROOT / "data/xjtlu_2023/XJTLU_2023_Keypoints_ALL"
 
 SMALL_OBJ_PTS = np.array(
     [
-        [-s3d.DIFFUSER_W / 2.0, -s3d.DIFFUSER_H / 2.0, 0.0],
-        [-s3d.DIFFUSER_W / 2.0, +s3d.DIFFUSER_H / 2.0, 0.0],
-        [+s3d.DIFFUSER_W / 2.0, +s3d.DIFFUSER_H / 2.0, 0.0],
-        [+s3d.DIFFUSER_W / 2.0, -s3d.DIFFUSER_H / 2.0, 0.0],
+        [-s3d.ARMOR_KP_W / 2.0, -s3d.ARMOR_KP_H / 2.0, 0.0],
+        [-s3d.ARMOR_KP_W / 2.0, +s3d.ARMOR_KP_H / 2.0, 0.0],
+        [+s3d.ARMOR_KP_W / 2.0, +s3d.ARMOR_KP_H / 2.0, 0.0],
+        [+s3d.ARMOR_KP_W / 2.0, -s3d.ARMOR_KP_H / 2.0, 0.0],
     ],
     dtype=np.float64,
 )
@@ -82,7 +82,7 @@ def solve_armor_pnp_relaxed(kpts_px: np.ndarray, img_w: int, img_h: int) -> dict
     """放宽远距与大侧角阈值的 PnP 求解，用于 Track A 供体提取。"""
     fx, fy, cx, cy = s3d.estimate_camera_intrinsics(img_w, img_h)
     K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
-    img_pts = kpts_px.astype(np.float64).reshape(4, 2)
+    img_pts = s3d.canonicalize_armor_kpts(kpts_px)
     ok, rvec, tvec = cv2.solvePnP(SMALL_OBJ_PTS, img_pts, K, None, flags=cv2.SOLVEPNP_IPPE)
     if not ok:
         return None
@@ -105,10 +105,17 @@ def solve_armor_pnp_relaxed(kpts_px: np.ndarray, img_w: int, img_h: int) -> dict
     }
 
 
-def sample_vehicle_and_color(rng: random.Random, off_prob: float) -> tuple[int, int]:
-    """40% 类别 3, 60% 均匀分布于其余 5 个小装甲板类 (0, 2, 4, 5, 6); 颜色 45%红/45%蓝/10%灰。"""
-    if rng.random() < 0.40:
+def sample_vehicle_and_color(
+    rng: random.Random,
+    off_prob: float,
+    no3_prob: float = 0.40,
+    boost_hard: bool = False,
+) -> tuple[int, int]:
+    """采样小装甲板车辆类别 (0,2,3,4,5,6) 与颜色 (0=red,1=blue,2=gray_off)。"""
+    if rng.random() < no3_prob:
         veh = 3
+    elif boost_hard:
+        veh = rng.choices([0, 2, 4, 5, 6], weights=[0.13, 0.24, 0.26, 0.24, 0.13])[0]
     else:
         veh = rng.choice([0, 2, 4, 5, 6])
     r = rng.random()
@@ -119,6 +126,145 @@ def sample_vehicle_and_color(rng: random.Random, off_prob: float) -> tuple[int, 
     else:
         col = 1
     return veh, col
+
+
+def sample_free_pose_armors(
+    erased: np.ndarray,
+    w: int,
+    h: int,
+    rng: random.Random,
+    args,
+    track_name: str,
+    stats_veh: dict[int, int],
+    stats_col: dict[int, int],
+    stats_yaw: list[float],
+    stats_diag: list[float],
+) -> list[dict]:
+    """在任意背景图上采样 1-3 块自由位姿小装甲板 (用于 Track B XJTLU 与 Track C RMUC 反事实正样本)。"""
+    fx = fy = float(max(w, h)) * rng.uniform(1.00, 1.32)
+    cx, cy = w * 0.5, h * 0.5
+    n_armors = rng.choices([1, 2, 3], weights=[0.42, 0.40, 0.18])[0]
+    boost = bool(getattr(args, "boost_hard", False))
+    no3_prob = float(getattr(args, "no3_prob", 0.40))
+    max_diag_frac = 0.62 if boost else 0.55
+
+    placed_boxes = []
+    armors_meta = []
+    for _ in range(n_armors):
+        for _attempt in range(25):
+            u_y = rng.random()
+            if boost:
+                if u_y < 0.16:
+                    ay = rng.uniform(0.0, 15.0)
+                elif u_y < 0.38:
+                    ay = rng.uniform(15.0, 30.0)
+                elif u_y < 0.66:
+                    ay = rng.uniform(30.0, 48.0)
+                else:
+                    ay = rng.uniform(48.0, 70.0)
+            else:
+                if u_y < 0.22:
+                    ay = rng.uniform(0.0, 15.0)
+                elif u_y < 0.48:
+                    ay = rng.uniform(15.0, 30.0)
+                elif u_y < 0.76:
+                    ay = rng.uniform(30.0, 48.0)
+                else:
+                    ay = rng.uniform(48.0, 68.0)
+            yaw = ay * rng.choice([-1.0, 1.0])
+            pitch = rng.uniform(-16.0, 24.0)
+            roll = rng.uniform(-12.0, 12.0) if rng.random() < 0.80 else rng.uniform(-28.0, 28.0)
+
+            u_z = rng.random()
+            if boost:
+                if u_z < 0.42:
+                    z = rng.uniform(3.8, 7.2)
+                elif u_z < 0.76:
+                    z = rng.uniform(1.6, 3.8)
+                else:
+                    z = rng.uniform(0.68, 1.6)
+            else:
+                if u_z < 0.40:
+                    z = rng.uniform(3.6, 6.8)
+                elif u_z < 0.75:
+                    z = rng.uniform(1.7, 3.6)
+                else:
+                    z = rng.uniform(0.85, 1.7)
+
+            u_px = rng.uniform(w * 0.10, w * 0.90)
+            v_px = rng.uniform(h * 0.12, h * 0.88)
+            tx = (u_px - cx) * z / fx
+            ty = (v_px - cy) * z / fy
+            t_vec = np.array([tx, ty, z], dtype=np.float64)
+            R_mat = euler_to_rot_cv(yaw, pitch, roll)
+            if R_mat[2, 2] <= 0.12:
+                continue
+
+            proj = project_small_armor(R_mat, t_vec, fx, fy, cx, cy)
+            if (
+                np.any(proj[:, 0] < 6)
+                or np.any(proj[:, 0] > w - 7)
+                or np.any(proj[:, 1] < 6)
+                or np.any(proj[:, 1] > h - 7)
+            ):
+                continue
+            diag = float(np.linalg.norm(proj[2] - proj[0]))
+            if diag < 14.0 or diag > min(w, h) * max_diag_frac:
+                continue
+            box = (
+                float(proj[:, 0].min()),
+                float(proj[:, 1].min()),
+                float(proj[:, 0].max()),
+                float(proj[:, 1].max()),
+            )
+            if any(bboxes_overlap(box, pb, pad=12.0) for pb in placed_boxes):
+                continue
+
+            placed_boxes.append(box)
+            x0 = max(0, int(box[0]) - 6)
+            y0 = max(0, int(box[1]) - 6)
+            x1 = min(w, int(box[2]) + 6)
+            y1 = min(h, int(box[3]) + 6)
+            patch = erased[y0:y1, x0:x1]
+            if patch.size < 12:
+                placed_boxes.pop()
+                continue
+            patch_stats = {
+                "mean": patch.reshape(-1, 3).mean(axis=0).astype(np.float64),
+                "var": patch.reshape(-1, 3).var(axis=0).astype(np.float64),
+            }
+            optical = s3d.estimate_optical_seeds(erased, proj, patch_stats)
+            tveh, tcol = sample_vehicle_and_color(rng, args.off_prob, no3_prob=no3_prob, boost_hard=boost)
+            stats_veh[tveh] += 1
+            stats_col[tcol] += 1
+            n = -R_mat[:, 2]
+            stats_yaw.append(abs(math.degrees(math.atan2(n[0], max(1e-6, -n[2])))))
+            stats_diag.append(diag)
+
+            bloom_boost = bool(boost and diag >= 90.0 and tcol in (0, 1) and rng.random() < 0.45)
+
+            armors_meta.append(
+                {
+                    "track": track_name,
+                    "orig_class": "RMUC_FREE" if track_name == "rmuc_free_pose" else "FREE",
+                    "target_vehicle": tveh,
+                    "target_color": tcol,
+                    "bloom_boost": bloom_boost,
+                    "orig_kpts_px": proj.tolist(),
+                    "pnp": {
+                        "fx": fx,
+                        "fy": fy,
+                        "cx": cx,
+                        "cy": cy,
+                        "R": R_mat.tolist(),
+                        "t": t_vec.tolist(),
+                        "reproj_err": 0.0,
+                    },
+                    "optical": optical,
+                }
+            )
+            break
+    return armors_meta
 
 
 def bboxes_overlap(b1: tuple[float, float, float, float], b2: tuple[float, float, float, float], pad: float = 8.0) -> bool:
@@ -180,6 +326,9 @@ def prepare(args):
         scan_limit = len(non_val_items)
 
     for img_p, all_objs in non_val_items[:scan_limit]:
+        # 跳过 1 号 (B1/R1) 及 XJTLU 已知 1 号/大装甲板帧号区间 (2597-2948, 3181-3599)
+        if s3d.is_skip_frame_id(img_p.stem):
+            continue
         if any(c in ("B1", "R1") for c, _, _ in all_objs):
             continue
         im = cv2.imread(str(img_p))
@@ -191,16 +340,25 @@ def prepare(args):
         max_yaw = 0.0
         min_diag = 1e9
         for cname, _, k_norm in all_objs:
-            k_px = k_norm * np.array([w, h], dtype=np.float64)
+            k_px = s3d.canonicalize_armor_kpts(k_norm * np.array([w, h], dtype=np.float64))
             diag = float(np.linalg.norm(k_px[2] - k_px[0]))
             if diag < 14.0:
+                ok_all = False
+                break
+            # 严格过滤疑似大装甲板 / 畸变标定 (宽高比 AR 与 PnP 俯仰角 |pitch|)
+            if s3d.armor_aspect_ratio(k_px) > args.max_ar:
                 ok_all = False
                 break
             pnp = solve_armor_pnp_relaxed(k_px, w, h)
             if pnp is None:
                 ok_all = False
                 break
-            n = -np.array(pnp["R"])[:, 2]
+            R_mat = np.array(pnp["R"], dtype=np.float64)
+            pitch_abs = abs(math.degrees(math.asin(float(np.clip(-R_mat[1, 2], -1.0, 1.0)))))
+            if pitch_abs > args.max_pitch:
+                ok_all = False
+                break
+            n = -R_mat[:, 2]
             ay = abs(math.degrees(math.atan2(n[0], max(1e-6, -n[2]))))
             max_yaw = max(max_yaw, ay)
             min_diag = min(min_diag, diag)
@@ -260,11 +418,26 @@ def prepare(args):
                 used_stems.add(entry[0].stem)
                 selected_bf.append(entry)
 
+    # 若干净小装甲板唯一帧仍不足 n_bf 且允许二次随机化，则按新随机种子重采样不同数字/颜色/光照/微扰位姿补足
+    unique_bf_entries = list(selected_bf)
+    if args.allow_repeat and len(selected_bf) < n_bf and unique_bf_entries:
+        rep_round = 2
+        while len(selected_bf) < n_bf:
+            pool_rep = list(unique_bf_entries)
+            rng.shuffle(pool_rep)
+            for entry in pool_rep:
+                if len(selected_bf) >= n_bf:
+                    break
+                selected_bf.append(entry)
+            rep_round += 1
+        print(f"[prepare_v2] Extended {len(unique_bf_entries)} unique clean frames -> {len(selected_bf)} via re-randomized passes")
+
     manifest_items = []
     stats_veh = {k: 0 for k in (0, 2, 3, 4, 5, 6)}
     stats_col = {0: 0, 1: 0, 2: 0}
     stats_yaw = []
     stats_diag = []
+    seen_bf_count: dict[str, int] = {}
 
     # 写 Track A (带受控 3D 位姿微扰)
     for img_p, all_objs, pnp_list, w, h in selected_bf:
@@ -275,7 +448,7 @@ def prepare(args):
         armors_meta = []
         for cname, k_px, pnp in pnp_list:
             try:
-                res = s3d.erase_armor_with_platesynth(synth, erased, k_px, is_large=False)
+                res = s3d.erase_armor_with_platesynth(synth, erased, k_px)
             except Exception:
                 res = None
             if res is None:
@@ -314,12 +487,16 @@ def prepare(args):
                 pnp_use = pnp
                 k_use = k_px
 
-            tveh, tcol = sample_vehicle_and_color(rng, args.off_prob)
+            tveh, tcol = sample_vehicle_and_color(
+                rng, args.off_prob, no3_prob=args.no3_prob, boost_hard=args.boost_hard
+            )
             stats_veh[tveh] += 1
             stats_col[tcol] += 1
             n = -np.array(pnp_use["R"])[:, 2]
             stats_yaw.append(abs(math.degrees(math.atan2(n[0], max(1e-6, -n[2])))))
-            stats_diag.append(float(np.linalg.norm(k_use[2] - k_use[0])))
+            diag_use = float(np.linalg.norm(k_use[2] - k_use[0]))
+            stats_diag.append(diag_use)
+            bloom_boost = bool(args.boost_hard and diag_use >= 90.0 and tcol in (0, 1) and rng.random() < 0.40)
 
             armors_meta.append(
                 {
@@ -327,15 +504,19 @@ def prepare(args):
                     "orig_class": cname,
                     "target_vehicle": tveh,
                     "target_color": tcol,
+                    "bloom_boost": bloom_boost,
                     "orig_kpts_px": k_use.tolist(),
                     "pnp": pnp_use,
                     "optical": optical,
                 }
             )
 
-        item_id = f"bf_{img_p.stem}"
-        bg_path = bg_dir / f"bg_{item_id}.png"
-        cv2.imwrite(str(bg_path), erased)
+        rep_idx = seen_bf_count.get(img_p.stem, 0) + 1
+        seen_bf_count[img_p.stem] = rep_idx
+        item_id = f"bf_{img_p.stem}" if rep_idx == 1 else f"bf_{img_p.stem}_r{rep_idx}"
+        bg_path = bg_dir / f"bg_bf_{img_p.stem}.png"
+        if not bg_path.exists():
+            cv2.imwrite(str(bg_path), erased)
         manifest_items.append(
             {
                 "id": item_id,
@@ -349,10 +530,27 @@ def prepare(args):
         )
 
     # ---------------- Track B: 自由位姿多目标 3D 合成 (打破正对与近距偏置) ----------------
-    bg_candidates = [x for x in non_val_items if x[0].stem not in used_stems]
+    bg_candidates = [
+        x for x in non_val_items
+        if x[0].stem not in used_stems
+        and not s3d.is_skip_frame_id(x[0].stem)
+        and not any(c in ("B1", "R1") for c, _, _ in x[1])
+    ]
     rng.shuffle(bg_candidates)
+    # 若要求更多自由位姿样本 (scaling 实验)，优先用未使用的干净底图，不足时允许复用 Track A 的干净底图并在 --allow-repeat 下做多轮随机化
+    if args.allow_repeat and len(bg_candidates) < args.n_free:
+        extra_bgs = [
+            x for x in non_val_items
+            if not s3d.is_skip_frame_id(x[0].stem)
+            and not any(c in ("B1", "R1") for c, _, _ in x[1])
+        ]
+        while len(bg_candidates) < args.n_free and extra_bgs:
+            pool_rep = list(extra_bgs)
+            rng.shuffle(pool_rep)
+            bg_candidates.extend(pool_rep)
 
     n_free_done = 0
+    seen_fp_count: dict[str, int] = {}
     for img_p, all_objs in bg_candidates:
         if n_free_done >= args.n_free:
             break
@@ -365,7 +563,7 @@ def prepare(args):
         for cname, _, k_norm in all_objs:
             k_px = k_norm * np.array([w, h], dtype=np.float64)
             try:
-                res = s3d.erase_armor_with_platesynth(synth, erased, k_px, is_large=cname in ("B1", "R1"))
+                res = s3d.erase_armor_with_platesynth(synth, erased, k_px)
             except Exception:
                 ok_bg = False
                 break
@@ -376,115 +574,17 @@ def prepare(args):
         if not ok_bg:
             continue
 
-        fx = fy = float(max(w, h)) * rng.uniform(1.00, 1.32)
-        cx, cy = w * 0.5, h * 0.5
-        n_armors = rng.choices([1, 2, 3], weights=[0.42, 0.40, 0.18])[0]
-
-        placed_boxes = []
-        armors_meta = []
-        for _ in range(n_armors):
-            for _attempt in range(25):
-                # 主动采样宽范围 |yaw| (重点补齐 30°-68° 大侧角)
-                u_y = rng.random()
-                if u_y < 0.22:
-                    ay = rng.uniform(0.0, 15.0)
-                elif u_y < 0.48:
-                    ay = rng.uniform(15.0, 30.0)
-                elif u_y < 0.76:
-                    ay = rng.uniform(30.0, 48.0)
-                else:
-                    ay = rng.uniform(48.0, 68.0)
-                yaw = ay * rng.choice([-1.0, 1.0])
-                pitch = rng.uniform(-16.0, 24.0)
-                roll = rng.uniform(-12.0, 12.0) if rng.random() < 0.80 else rng.uniform(-28.0, 28.0)
-
-                # 主动采样距离 z (重点补齐 3.6-6.8m 远距小目标)
-                u_z = rng.random()
-                if u_z < 0.40:
-                    z = rng.uniform(3.6, 6.8)
-                elif u_z < 0.75:
-                    z = rng.uniform(1.7, 3.6)
-                else:
-                    z = rng.uniform(0.85, 1.7)
-
-                # 画面内随机落点
-                u_px = rng.uniform(w * 0.10, w * 0.90)
-                v_px = rng.uniform(h * 0.12, h * 0.88)
-                tx = (u_px - cx) * z / fx
-                ty = (v_px - cy) * z / fy
-                t_vec = np.array([tx, ty, z], dtype=np.float64)
-                R_mat = euler_to_rot_cv(yaw, pitch, roll)
-                if R_mat[2, 2] <= 0.12:
-                    continue
-
-                proj = project_small_armor(R_mat, t_vec, fx, fy, cx, cy)
-                if (
-                    np.any(proj[:, 0] < 6)
-                    or np.any(proj[:, 0] > w - 7)
-                    or np.any(proj[:, 1] < 6)
-                    or np.any(proj[:, 1] > h - 7)
-                ):
-                    continue
-                diag = float(np.linalg.norm(proj[2] - proj[0]))
-                if diag < 14.0 or diag > min(w, h) * 0.55:
-                    continue
-                box = (
-                    float(proj[:, 0].min()),
-                    float(proj[:, 1].min()),
-                    float(proj[:, 0].max()),
-                    float(proj[:, 1].max()),
-                )
-                if any(bboxes_overlap(box, pb, pad=12.0) for pb in placed_boxes):
-                    continue
-
-                placed_boxes.append(box)
-                # 直接从目标落点周围裁剪局部背景统计估算光学种子 (快速且无奇异矩阵风险)
-                x0 = max(0, int(box[0]) - 6)
-                y0 = max(0, int(box[1]) - 6)
-                x1 = min(w, int(box[2]) + 6)
-                y1 = min(h, int(box[3]) + 6)
-                patch = erased[y0:y1, x0:x1]
-                if patch.size < 12:
-                    placed_boxes.pop()
-                    continue
-                patch_stats = {
-                    "mean": patch.reshape(-1, 3).mean(axis=0).astype(np.float64),
-                    "var": patch.reshape(-1, 3).var(axis=0).astype(np.float64),
-                }
-                optical = s3d.estimate_optical_seeds(erased, proj, patch_stats)
-                tveh, tcol = sample_vehicle_and_color(rng, args.off_prob)
-                stats_veh[tveh] += 1
-                stats_col[tcol] += 1
-                n = -R_mat[:, 2]
-                stats_yaw.append(abs(math.degrees(math.atan2(n[0], max(1e-6, -n[2])))))
-                stats_diag.append(diag)
-
-                armors_meta.append(
-                    {
-                        "track": "free_pose",
-                        "orig_class": "FREE",
-                        "target_vehicle": tveh,
-                        "target_color": tcol,
-                        "orig_kpts_px": proj.tolist(),
-                        "pnp": {
-                            "fx": fx,
-                            "fy": fy,
-                            "cx": cx,
-                            "cy": cy,
-                            "R": R_mat.tolist(),
-                            "t": t_vec.tolist(),
-                            "reproj_err": 0.0,
-                        },
-                        "optical": optical,
-                    }
-                )
-                break
-
+        armors_meta = sample_free_pose_armors(
+            erased, w, h, rng, args, "free_pose", stats_veh, stats_col, stats_yaw, stats_diag
+        )
         if not armors_meta:
             continue
-        item_id = f"fp_{img_p.stem}"
-        bg_path = bg_dir / f"bg_{item_id}.png"
-        cv2.imwrite(str(bg_path), erased)
+        rep_idx = seen_fp_count.get(img_p.stem, 0) + 1
+        seen_fp_count[img_p.stem] = rep_idx
+        item_id = f"fp_{img_p.stem}" if rep_idx == 1 else f"fp_{img_p.stem}_r{rep_idx}"
+        bg_path = bg_dir / f"bg_fp_{img_p.stem}.png"
+        if not bg_path.exists():
+            cv2.imwrite(str(bg_path), erased)
         manifest_items.append(
             {
                 "id": item_id,
@@ -498,6 +598,48 @@ def prepare(args):
         )
         n_free_done += 1
 
+    # ---------------- Track C: RMUC Mode B 反事实正样本 (打破 RMUC 场馆域捷径) ----------------
+    n_rmuc_done = 0
+    if args.n_rmuc_pos > 0 and args.rmuc_bg_dir:
+        rmuc_dir = Path(args.rmuc_bg_dir).resolve()
+        rmuc_bgs = sorted(p for p in rmuc_dir.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
+        assert rmuc_bgs, f"No RMUC background images found in {rmuc_dir}"
+        rng.shuffle(rmuc_bgs)
+        rmuc_queue = list(rmuc_bgs)
+        while len(rmuc_queue) < args.n_rmuc_pos:
+            extra = list(rmuc_bgs)
+            rng.shuffle(extra)
+            rmuc_queue.extend(extra)
+        seen_rmuc_count: dict[str, int] = {}
+        for rp in rmuc_queue:
+            if n_rmuc_done >= args.n_rmuc_pos:
+                break
+            im_r = cv2.imread(str(rp))
+            if im_r is None:
+                continue
+            rh, rw = im_r.shape[:2]
+            armors_meta = sample_free_pose_armors(
+                im_r, rw, rh, rng, args, "rmuc_free_pose", stats_veh, stats_col, stats_yaw, stats_diag
+            )
+            if not armors_meta:
+                continue
+            rep_idx = seen_rmuc_count.get(rp.stem, 0) + 1
+            seen_rmuc_count[rp.stem] = rep_idx
+            item_id = f"rmuc_{n_rmuc_done:05d}" if rep_idx == 1 else f"rmuc_{n_rmuc_done:05d}_r{rep_idx}"
+            manifest_items.append(
+                {
+                    "id": item_id,
+                    "track": "rmuc_free_pose",
+                    "orig_img": str(rp),
+                    "erased_bg": str(rp),
+                    "width": rw,
+                    "height": rh,
+                    "armors": armors_meta,
+                }
+            )
+            n_rmuc_done += 1
+        print(f"[prepare_v2] Track C RMUC counterfactual positives: {n_rmuc_done} from {len(rmuc_bgs)} unique Mode B frames")
+
     (bf3d_work / "seeds_manifest.json").write_text(
         json.dumps({"count": len(manifest_items), "items": manifest_items}, indent=2, ensure_ascii=False)
     )
@@ -508,6 +650,7 @@ def prepare(args):
         "total_images": len(manifest_items),
         "track_a_backfill": len(selected_bf),
         "track_b_free_pose": n_free_done,
+        "track_c_rmuc_free_pose": n_rmuc_done,
         "total_armors": len(stats_yaw),
         "vehicle_counts": stats_veh,
         "color_counts": {"red": stats_col[0], "blue": stats_col[1], "gray_off": stats_col[2]},
@@ -539,15 +682,67 @@ def composite(args):
     for sub in ("images/train", "labels/train", "images/val", "labels/val"):
         (ds / sub).mkdir(parents=True, exist_ok=True)
 
-    # 链接完全相同的 1,000 张零泄漏真实验证集
+    # 链接验证集（默认复用原 1,000 张；开启 --clean-val 时仅保留小装甲板且不含 1 号的目标/图像）
     v1_ds = EXP_V1 / "ds_pure_synth_1000"
+    val_kept = 0
+    val_objs_kept = 0
     for img_p in sorted((v1_ds / "images/val").glob("*.jpg")):
         lbl_p = v1_ds / "labels/val" / f"{img_p.stem}.txt"
-        if lbl_p.exists():
+        if not lbl_p.exists():
+            continue
+        if args.clean_val:
+            if s3d.is_skip_frame_id(img_p.stem):
+                continue
+            im_v = cv2.imread(str(img_p))
+            if im_v is None:
+                continue
+            vh, vw = im_v.shape[:2]
+            kept_lines = []
+            for line in lbl_p.read_text().splitlines():
+                parts = line.strip().split()
+                if len(parts) < 18:
+                    continue
+                if int(parts[1]) == 1:
+                    continue
+                k_px = np.array(
+                    [
+                        [float(parts[6]) * vw, float(parts[7]) * vh],
+                        [float(parts[9]) * vw, float(parts[10]) * vh],
+                        [float(parts[12]) * vw, float(parts[13]) * vh],
+                        [float(parts[15]) * vw, float(parts[16]) * vh],
+                    ],
+                    dtype=np.float64,
+                )
+                k_px = s3d.canonicalize_armor_kpts(k_px)
+                if s3d.armor_aspect_ratio(k_px) > args.val_max_ar:
+                    continue
+                k_norm = np.clip(k_px / np.array([vw, vh], dtype=np.float64), 0.0, 1.0)
+                x0, y0 = k_norm.min(axis=0)
+                x1, y1 = k_norm.max(axis=0)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                bbox = [(x0 + x1) * 0.5, (y0 + y1) * 0.5, x1 - x0, y1 - y0]
+                kept_lines.append(zse.format_ulm_lines([(int(parts[0]), int(parts[1]), bbox, k_norm)]).strip())
+            if not kept_lines:
+                continue
+            os.link(img_p, ds / "images/val" / img_p.name)
+            (ds / "labels/val" / lbl_p.name).write_text("\n".join(kept_lines) + "\n")
+            val_kept += 1
+            val_objs_kept += len(kept_lines)
+        else:
             os.link(img_p, ds / "images/val" / img_p.name)
             os.link(lbl_p, ds / "labels/val" / lbl_p.name)
+            val_kept += 1
+    if args.clean_val:
+        print(f"[composite] Clean small-armor no-#1 val: {val_kept} images, {val_objs_kept} instances")
 
-    data_yaml = (v1_ds / "data.yaml").read_text().replace(str(v1_ds.resolve()), str(ds.resolve()))
+    data_yaml_lines = []
+    for line in (v1_ds / "data.yaml").read_text().splitlines():
+        if line.startswith("path:"):
+            data_yaml_lines.append(f"path: {ds.resolve()}")
+        else:
+            data_yaml_lines.append(line)
+    data_yaml = "\n".join(data_yaml_lines) + "\n"
     data_yaml = data_yaml.replace("flip_idx:\n- 1\n- 0\n- 3\n- 2", "flip_idx:\n- 3\n- 2\n- 1\n- 0")
     (ds / "data.yaml").write_text(data_yaml)
 
@@ -560,6 +755,7 @@ def composite(args):
     total_items = len(render_meta["items"])
     preview_stride = max(1, total_items // 9)
     count = 0
+    track_counts: dict[str, int] = {}
     for item in render_meta["items"]:
         bg = cv2.imread(item["erased_bg"])
         if bg is None:
@@ -578,6 +774,9 @@ def composite(args):
                 rng,
                 gt_kpts_norm=armor.get("gt_kpts_norm"),
                 degrade_v3=args.degrade_v3,
+                degrade_v3b=args.degrade_v3b,
+                crop=armor.get("crop"),
+                bloom_boost=bool(armor.get("bloom_boost", False)),
             )
             kpts = np.clip(np.array(armor["gt_kpts_norm"], dtype=np.float64), 0.0, 1.0)
             tveh = int(armor.get("target_vehicle", 3))
@@ -586,12 +785,19 @@ def composite(args):
         if not ulm_objs:
             continue
 
-        if args.degrade_v3:
+        if args.degrade_v3b:
+            jpeg_q = int(rng.integers(78, 96))
+        elif args.degrade_v3:
             comp, jpeg_q = s3d.post_composite_degrade_v3(comp, rng)
         else:
             jpeg_q = int(rng.integers(85, 96))
 
-        out_stem = f"v3_{item['id']}" if args.degrade_v3 else f"v2_{item['id']}"
+        if args.degrade_v3b:
+            out_stem = f"v3b_{item['id']}"
+        elif args.degrade_v3:
+            out_stem = f"v3_{item['id']}"
+        else:
+            out_stem = f"v2_{item['id']}"
         img_out = synth_dir / f"{out_stem}.jpg"
         cv2.imwrite(str(img_out), comp, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_q])
         os.link(img_out, ds / "images/train" / f"{out_stem}.jpg")
@@ -614,26 +820,123 @@ def composite(args):
             cv2.putText(crop, f"{item['id']} q={jpeg_q}", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
             zoom_tiles.append(crop)
 
+        tname = str(item.get("track", "unknown"))
+        track_counts[tname] = track_counts.get(tname, 0) + 1
         count += 1
         if count % 300 == 0:
             print(f"[composite] Progress {count}/{total_items}")
 
+    # 加入纯背景负样本（空标签文件）：支持 tag=path 或 tag=path:count 精确配额混配
+    neg_target = int(args.neg_count) if args.neg_count > 0 else int(round(count * float(args.neg_ratio)))
+    neg_written = 0
+    neg_source_counts: dict[str, int] = {}
+    has_explicit_quotas = any(":" in s and not Path(s).exists() for s in args.neg_bg_dirs)
+    if neg_target > 0 or has_explicit_quotas:
+        quota_candidates: list[tuple[str, Path]] = []
+        neg_pool: list[tuple[str, Path]] = []
+        ext_exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+        for d_str in args.neg_bg_dirs:
+            raw_spec = d_str
+            src_tag = "ext"
+            req_n = 0
+            if "=" in raw_spec and not Path(raw_spec).exists():
+                src_tag, raw_spec = raw_spec.split("=", 1)
+                src_tag = src_tag.strip() or "ext"
+            if ":" in raw_spec and not Path(raw_spec).exists():
+                left, right = raw_spec.rsplit(":", 1)
+                if right.isdigit():
+                    raw_spec = left
+                    req_n = int(right)
+            d_path = Path(raw_spec)
+            if not d_path.exists():
+                print(f"[composite] WARN: neg dir missing: {d_path}")
+                continue
+            files = [p for p in sorted(d_path.rglob("*")) if p.suffix.lower() in ext_exts]
+            rng.shuffle(files)
+            if req_n > 0:
+                chosen = files[:req_n]
+                quota_candidates.extend((src_tag, p) for p in chosen)
+            else:
+                neg_pool.extend((src_tag, p) for p in files)
+
+        rng.shuffle(neg_pool)
+        if has_explicit_quotas:
+            candidates = quota_candidates + neg_pool
+            if neg_target <= 0:
+                neg_target = len(quota_candidates)
+        elif args.no_erased_neg:
+            candidates = neg_pool
+        else:
+            erased_seen: set[str] = set()
+            fp_bgs: list[tuple[str, Path]] = []
+            bf_bgs: list[tuple[str, Path]] = []
+            for item in render_meta["items"]:
+                eb = item.get("erased_bg", "")
+                if not eb or eb in erased_seen:
+                    continue
+                if item.get("track") == "rmuc_free_pose":
+                    continue
+                ep = Path(eb)
+                if not ep.exists():
+                    continue
+                erased_seen.add(eb)
+                if item.get("track") == "free_pose":
+                    fp_bgs.append(("erased", ep))
+                else:
+                    bf_bgs.append(("erased", ep))
+            rng.shuffle(fp_bgs)
+            rng.shuffle(bf_bgs)
+            candidates = neg_pool + fp_bgs + bf_bgs
+        for src_tag, np_path in candidates:
+            if neg_written >= neg_target:
+                break
+            im_n = cv2.imread(str(np_path))
+            if im_n is None:
+                continue
+            q_n = int(rng.integers(78, 96))
+            neg_stem = f"neg_{src_tag}_{neg_written:05d}_{np_path.stem}"
+            neg_out = synth_dir / f"{neg_stem}.jpg"
+            cv2.imwrite(str(neg_out), im_n, [int(cv2.IMWRITE_JPEG_QUALITY), q_n])
+            os.link(neg_out, ds / "images/train" / f"{neg_stem}.jpg")
+            (ds / "labels/train" / f"{neg_stem}.txt").write_text("")
+            neg_source_counts[src_tag] = neg_source_counts.get(src_tag, 0) + 1
+            neg_written += 1
+
+    comp_stats = {
+        "pos_total": count,
+        "pos_by_track": track_counts,
+        "neg_total": neg_written,
+        "neg_by_source": neg_source_counts,
+        "train_total": count + neg_written,
+        "val_kept": val_kept,
+    }
+    (exp_v2 / f"{args.ds_name}_stats.json").write_text(json.dumps(comp_stats, indent=2, ensure_ascii=False))
+    print(f"[composite] Stats: {json.dumps(comp_stats, ensure_ascii=False)}")
+
     if len(preview_tiles) >= 9:
-        grid_name = "v3_preview_grid.jpg" if args.degrade_v3 else "v2_preview_grid.jpg"
+        if args.degrade_v3b:
+            grid_name, zname = "v3b_preview_grid.jpg", "v3b_preview_zoom.jpg"
+        elif args.degrade_v3:
+            grid_name, zname = "v3_preview_grid.jpg", "v3_preview_zoom.jpg"
+        else:
+            grid_name, zname = "v2_preview_grid.jpg", "v2_preview_zoom.jpg"
         grid = np.vstack([np.hstack(preview_tiles[i : i + 3]) for i in range(0, 9, 3)])
         cv2.imwrite(str(exp_v2 / grid_name), grid)
         print(f"[composite] Saved preview grid -> {exp_v2 / grid_name}")
-        zname = "v3_preview_zoom.jpg" if args.degrade_v3 else "v2_preview_zoom.jpg"
         zgrid = np.vstack([np.hstack(zoom_tiles[i : i + 3]) for i in range(0, 9, 3)])
         cv2.imwrite(str(exp_v2 / zname), zgrid)
         print(f"[composite] Saved zoom grid -> {exp_v2 / zname}")
 
-    print(f"[composite] Done! {count} 100%-synthetic train images -> {ds}")
+    print(
+        f"[composite] Done! {count} synthetic positive + {neg_written} pure-bg negative = "
+        f"{count + neg_written} train images -> {ds}"
+    )
 
 
 def run_diagnostic(model, val_img_dir: Path, val_lbl_dir: Path, imgsz: int = 640) -> dict:
     tp_b3, fp_other, fp_bg, fn_b3 = 0, 0, 0, 0
-    tp_errs = []
+    tp_errs, tp_nmes = [], []
+    tp_canon_errs, tp_canon_nmes = [], []
     yaw_buckets = {"<15": [0, 0], "15-30": [0, 0], "30-45": [0, 0], ">45": [0, 0], "pnp_fail": [0, 0]}
     diag_buckets = {"<35": [0, 0], "35-65": [0, 0], "65-110": [0, 0], ">110": [0, 0]}
 
@@ -697,7 +1000,15 @@ def run_diagnostic(model, val_img_dir: Path, val_lbl_dir: Path, imgsz: int = 640
                     tp_b3 += 1
                     _, _, gkpt = gt_b3[best_j]
                     if pkpt is not None:
-                        tp_errs.append(float(np.linalg.norm(pkpt - gkpt, axis=1).mean()))
+                        gk_c = s3d.canonicalize_armor_kpts(gkpt)
+                        pk_c = s3d.canonicalize_armor_kpts(pkpt)
+                        diag_g = max(float(np.linalg.norm(gk_c[2] - gk_c[0])), 1e-6)
+                        err_raw = float(np.linalg.norm(pkpt - gkpt, axis=1).mean())
+                        err_canon = float(np.linalg.norm(pk_c - gk_c, axis=1).mean())
+                        tp_errs.append(err_raw)
+                        tp_nmes.append(err_raw / diag_g)
+                        tp_canon_errs.append(err_canon)
+                        tp_canon_nmes.append(err_canon / diag_g)
                 else:
                     if any(iou(pbox, ob) > 0.3 for _, _, ob in gt_other):
                         fp_other += 1
@@ -707,12 +1018,13 @@ def run_diagnostic(model, val_img_dir: Path, val_lbl_dir: Path, imgsz: int = 640
                 is_tp = j in matched_gt
                 if not is_tp:
                     fn_b3 += 1
-                diag = float(np.linalg.norm(gkpt[2] - gkpt[0]))
+                gk_c = s3d.canonicalize_armor_kpts(gkpt)
+                diag = float(np.linalg.norm(gk_c[2] - gk_c[0]))
                 db = "<35" if diag < 35 else ("35-65" if diag < 65 else ("65-110" if diag < 110 else ">110"))
                 diag_buckets[db][0] += 1
                 if is_tp:
                     diag_buckets[db][1] += 1
-                pnp = s3d.solve_armor_pnp(gkpt, w, h, is_large=False)
+                pnp = s3d.solve_armor_pnp(gk_c, w, h)
                 if pnp is None:
                     yb = "pnp_fail"
                 else:
@@ -728,6 +1040,9 @@ def run_diagnostic(model, val_img_dir: Path, val_lbl_dir: Path, imgsz: int = 640
     rec = tp_b3 / max(1, tp_b3 + fn_b3)
     f1 = 2 * prec * rec / max(1e-6, prec + rec)
     e = np.array(tp_errs) if tp_errs else np.array([999.0])
+    nme = np.array(tp_nmes) if tp_nmes else np.array([999.0])
+    ec = np.array(tp_canon_errs) if tp_canon_errs else np.array([999.0])
+    nmec = np.array(tp_canon_nmes) if tp_canon_nmes else np.array([999.0])
     return {
         "tp": tp_b3,
         "fn": fn_b3,
@@ -742,6 +1057,15 @@ def run_diagnostic(model, val_img_dir: Path, val_lbl_dir: Path, imgsz: int = 640
         "pck2": round(float((e <= 2.0).mean() * 100), 1),
         "pck5": round(float((e <= 5.0).mean() * 100), 1),
         "pck10": round(float((e <= 10.0).mean() * 100), 1),
+        "nme_mean_pct": round(float(nme.mean() * 100), 2),
+        "nme_median_pct": round(float(np.median(nme) * 100), 2),
+        "canon_kpt_err_mean": round(float(ec.mean()), 2),
+        "canon_kpt_err_median": round(float(np.median(ec)), 2),
+        "canon_pck2": round(float((ec <= 2.0).mean() * 100), 1),
+        "canon_pck5": round(float((ec <= 5.0).mean() * 100), 1),
+        "canon_pck10": round(float((ec <= 10.0).mean() * 100), 1),
+        "canon_nme_mean_pct": round(float(nmec.mean() * 100), 2),
+        "canon_nme_median_pct": round(float(np.median(nmec) * 100), 2),
         "recall_by_yaw": {k: f"{v[1]}/{v[0]} ({v[1]/max(1,v[0])*100:.1f}%)" for k, v in yaw_buckets.items()},
         "recall_by_diag": {k: f"{v[1]}/{v[0]} ({v[1]/max(1,v[0])*100:.1f}%)" for k, v in diag_buckets.items()},
     }
@@ -770,7 +1094,7 @@ def train(args):
             "imgsz": args.imgsz,
             "batch": args.batch,
             "device": 0,
-            "workers": 4,
+            "workers": args.workers,
             "project": str(exp_v2 / "runs"),
             "name": run_name,
             "exist_ok": True,
@@ -785,7 +1109,7 @@ def train(args):
             "val": args.val,
             "plots": False,
             "verbose": False,
-            "cache": "ram",
+            "cache": args.cache,
         }
     )
     trainer.train()
@@ -823,6 +1147,30 @@ def train(args):
         "real_b3r3_eval": b3r3,
         "diagnostic": diag,
     }
+    if args.eval_legacy_val:
+        legacy_ds = EXP_V1 / "ds_pure_synth_1000"
+        if (legacy_ds / "data.yaml").exists():
+            legacy_runner = DualPoseValidator(
+                args={
+                    "model": str(best_pt),
+                    "data": str(legacy_ds / "data.yaml"),
+                    "imgsz": args.imgsz,
+                    "batch": 1,
+                    "device": 0,
+                    "plots": False,
+                    "verbose": False,
+                }
+            )
+            l_metrics = legacy_runner(model=str(best_pt))
+            result["legacy_val_1000"] = {
+                "box_mAP50": round(float(l_metrics.get("metrics/mAP50(B)", 0.0)), 4),
+                "box_mAP50_95": round(float(l_metrics.get("metrics/mAP50-95(B)", 0.0)), 4),
+                "pose_mAP50": round(float(l_metrics.get("metrics/mAP50(P)", 0.0)), 4),
+                "pose_mAP50_95": round(float(l_metrics.get("metrics/mAP50-95(P)", 0.0)), 4),
+                "real_b3r3_eval": zse.eval_real_b3r3(eval_m, legacy_ds / "images/val", legacy_ds / "labels/val", imgsz=args.imgsz),
+                "diagnostic": run_diagnostic(eval_m, legacy_ds / "images/val", legacy_ds / "labels/val", imgsz=args.imgsz),
+            }
+            del legacy_runner
     summary_out.write_text(json.dumps(result, indent=2, ensure_ascii=False))
     print(f"\n================ {run_name} SUMMARY ================")
     print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -841,13 +1189,27 @@ def main():
     p_prep.add_argument("--n-backfill", type=int, default=500)
     p_prep.add_argument("--n-free", type=int, default=1000)
     p_prep.add_argument("--max-scan", type=int, default=0)
+    p_prep.add_argument("--max-ar", type=float, default=3.0, help="过滤疑似大装甲板的最大宽高比 w/h")
+    p_prep.add_argument("--max-pitch", type=float, default=32.0, help="过滤异常 PnP 俯仰角 |pitch| 上限 (度)")
+    p_prep.add_argument("--allow-repeat", action="store_true", help="干净唯一帧不足时允许新随机化二次采样补足数量")
     p_prep.add_argument("--off-prob", type=float, default=0.10)
+    p_prep.add_argument("--no3-prob", type=float, default=0.40, help="3 号步兵采样占比 (默认 0.40；Plan A 建议 0.28)")
+    p_prep.add_argument("--boost-hard", action="store_true", help="加密 >45° 大侧角、>110px 近距过曝大板、<35px 小目标及 no2/outpost")
+    p_prep.add_argument("--rmuc-bg-dir", type=str, default="", help="Track C 反事实 RMUC Mode B 背景目录 (严禁含 val)")
+    p_prep.add_argument("--n-rmuc-pos", type=int, default=0, help="Track C 反事实 RMUC 正样本数量")
     p_prep.add_argument("--seed", type=int, default=42)
 
     p_comp = sub.add_parser("composite")
     p_comp.add_argument("--exp-root", type=str, default=str(EXP_V2))
     p_comp.add_argument("--ds-name", type=str, default="ds_pure_synth_v2_1500")
     p_comp.add_argument("--degrade-v3", action="store_true")
+    p_comp.add_argument("--degrade-v3b", action="store_true")
+    p_comp.add_argument("--clean-val", action="store_true", help="验证集剔除 1 号与大装甲板目标")
+    p_comp.add_argument("--val-max-ar", type=float, default=3.0)
+    p_comp.add_argument("--neg-ratio", type=float, default=0.0, help="按正样本数比例加入纯背景负样本 (如 0.15)")
+    p_comp.add_argument("--neg-count", type=int, default=0, help="显式指定纯背景负样本数量，覆盖 --neg-ratio")
+    p_comp.add_argument("--neg-bg-dirs", nargs="*", default=[], help="外部/场馆无装甲板背景目录，支持 path、tag=path 或 tag=path:count")
+    p_comp.add_argument("--no-erased-neg", action="store_true", help="禁止回退使用已擦除的 XJTLU 底图作为负样本 (杜绝漏标污染)")
     p_comp.add_argument("--seed", type=int, default=42)
 
     p_tr = sub.add_parser("train")
@@ -861,12 +1223,15 @@ def main():
     p_tr.add_argument("--epochs", type=int, default=100)
     p_tr.add_argument("--imgsz", type=int, default=640)
     p_tr.add_argument("--batch", type=int, default=16)
+    p_tr.add_argument("--workers", type=int, default=4)
+    p_tr.add_argument("--cache", type=str, default="ram")
     p_tr.add_argument("--seed", type=int, default=42)
     p_tr.add_argument("--run-name", type=str, default="PureSynth_v2_fixflip_SGD")
     p_tr.add_argument("--optimizer", type=str, default="SGD")
     p_tr.add_argument("--fliplr", type=float, default=0.0)
     p_tr.add_argument("--flipud", type=float, default=0.0)
     p_tr.add_argument("--val", action=argparse.BooleanOptionalAction, default=True)
+    p_tr.add_argument("--eval-legacy-val", action="store_true", help="训练后额外在旧版 1000 张 val 上评测以对比历史实验")
     p_tr.add_argument("--save-summary", type=str, default="")
 
     args = p.parse_args()

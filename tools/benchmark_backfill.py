@@ -48,8 +48,8 @@ def load_ultralytics_ulm():
 # Map XJTLU class names -> armor-ulm (color_id, vehicle_id)
 # armor-ulm: color 0=red, 1=blue, 2=gray; vehicle 0=sentry, 1=hero, 2=eng, 3=inf3, 4=inf4, 5=outpost, 6=base
 XJTLU_TO_ULM = {
-    "R1": (0, 1), "R2": (0, 2), "R3": (0, 3), "R4": (0, 4), "RO": (0, 5), "RS": (0, 0),
-    "B1": (1, 1), "B2": (1, 2), "B3": (1, 3), "B4": (1, 4), "BO": (1, 5), "BS": (1, 0),
+    "R2": (0, 2), "R3": (0, 3), "R4": (0, 4), "RO": (0, 5), "RS": (0, 0),
+    "B2": (1, 2), "B3": (1, 3), "B4": (1, 4), "BO": (1, 5), "BS": (1, 0),
 }
 
 

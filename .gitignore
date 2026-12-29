@@ -4,3 +4,4 @@ tmp/
 data/
 outputs/
 **/__pycache__/
+**/*.blend1

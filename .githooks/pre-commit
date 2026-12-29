@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+
+python3 tools/sync_readme_log.py
+
+if ! git diff --quiet -- README.md; then
+  git add README.md
+fi

@@ -13,6 +13,7 @@ import json
 import math
 import random
 import sys
+import time
 from pathlib import Path
 
 import bpy
@@ -25,14 +26,28 @@ def parse_args():
     argv = argv[argv.index("--") + 1 :] if "--" in argv else []
     p = argparse.ArgumentParser()
     p.add_argument("--manifest", type=str, required=True)
-    p.add_argument("--samples", type=int, default=24)
+    p.add_argument("--samples", type=int, default=12)
+    p.add_argument("--adaptive-threshold", type=float, default=0.04)
+    p.add_argument("--png-compression", type=int, default=0)
+    p.add_argument("--no-crop", action="store_true", help="禁用 crop_to_border（退回整图 RGBA 输出）")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args(argv)
 
 
-def setup_gpu(scene):
+def setup_gpu(scene, adaptive_threshold: float = 0.04):
     scene.render.engine = "CYCLES"
+    scene.render.use_persistent_data = True
     scene.cycles.use_denoising = True
+    scene.cycles.use_adaptive_sampling = True
+    scene.cycles.adaptive_threshold = adaptive_threshold
+    scene.cycles.max_bounces = 4
+    scene.cycles.diffuse_bounces = 2
+    scene.cycles.glossy_bounces = 2
+    scene.cycles.transmission_bounces = 2
+    scene.cycles.volume_bounces = 0
+    scene.cycles.transparent_max_bounces = 4
+    scene.cycles.caustics_reflective = False
+    scene.cycles.caustics_refractive = False
     prefs = bpy.context.preferences.addons["cycles"].preferences
     for backend in ("OPTIX", "CUDA"):
         prefs.compute_device_type = backend
@@ -46,7 +61,9 @@ def setup_gpu(scene):
                 d.use = False
         if found:
             scene.cycles.device = "GPU"
-            print(f"[blender_render_3d] Using Cycles {backend} GPU")
+            if backend == "OPTIX":
+                scene.cycles.denoiser = "OPTIX"
+            print(f"[blender_render_3d] Using Cycles {backend} GPU (denoiser={scene.cycles.denoiser}, persistent=True, max_bounces=4)")
             return
     scene.cycles.device = "CPU"
 
@@ -66,29 +83,17 @@ def kelvin_to_rgb(kelvin: float) -> tuple[float, float, float]:
     return tuple(c ** 2.2 for c in srgb)
 
 
-def get_diffuser_3d_corners(part_obj) -> tuple[list[Vector], Vector]:
-    """提取 Part 局部坐标系下外灯罩 (material_index=1) 前表面 4 角点 (lt, lb, rb, rt) 与中心。"""
-    mesh = part_obj.data
-    mid_y = 0.045
-    left_v, right_v = [], []
-    for poly in mesh.polygons:
-        if poly.material_index == 1:
-            for vi in poly.vertices:
-                co = mesh.vertices[vi].co
-                (left_v if co.y < mid_y else right_v).append(co)
-    x_front = max(v.x for v in left_v + right_v)
-    ly = (min(v.y for v in left_v) + max(v.y for v in left_v)) * 0.5
-    ry = (min(v.y for v in right_v) + max(v.y for v in right_v)) * 0.5
-    z_min = min(v.z for v in left_v + right_v)
-    z_max = max(v.z for v in left_v + right_v)
-
-    corners = [
-        Vector((x_front, ly, z_max)),  # lt
-        Vector((x_front, ly, z_min)),  # lb
-        Vector((x_front, ry, z_min)),  # rb
-        Vector((x_front, ry, z_max)),  # rt
-    ]
-    center = Vector((x_front, (ly + ry) * 0.5, (z_min + z_max) * 0.5))
+def get_armor_anchor_corners(part_obj) -> tuple[list[Vector], Vector]:
+    """读取 Part 局部坐标系下 4 个 Armor.KP.* 空物体 (TL, BL, BR, TR) 坐标与中心。"""
+    inv_part = part_obj.matrix_world.inverted()
+    corners = []
+    for tag in ("TL", "BL", "BR", "TR"):
+        name = f"Armor.KP.{tag}"
+        obj = bpy.data.objects.get(name)
+        if obj is None or obj.type != "EMPTY" or obj.parent != part_obj:
+            raise ValueError(f"Expected EMPTY anchor '{name}' parented to '{part_obj.name}'")
+        corners.append(inv_part @ obj.matrix_world.translation)
+    center = sum(corners, Vector()) / 4.0
     return corners, center
 
 
@@ -285,24 +290,45 @@ def configure_motion_blur_keyframes(
     center_p: Vector,
     rng: random.Random,
 ) -> dict:
-    """按物理曝光时间 (0.5-3.0ms) 与平移 (0-4m/s) + 自转 (0-20rad/s) 叠加生成 3 帧线性关键帧。"""
-    # 曝光时间: 0.5ms ~ 3.0ms
-    t_exp = rng.uniform(0.0005, 0.0030)
-    # 平移速度: 0 ~ 4.0 m/s (以水平移动为主，附带少量竖直/前后分量)
-    v_mag = rng.uniform(0.0, 4.0)
+    """分桶清晰/轻模糊/中模糊生成 3 帧线性关键帧，并钳制最大切向位移 ≤11mm 以保留灯条特征。"""
+    u_mb = rng.random()
+    if u_mb < 0.55:
+        # 55% 清晰帧：短曝光、低速，灯条与数字均锐利
+        t_exp = rng.uniform(0.0003, 0.0008)
+        v_mag = rng.uniform(0.0, 1.5)
+        omega = rng.uniform(0.0, 5.0) * rng.choice([-1.0, 1.0])
+    elif u_mb < 0.85:
+        # 30% 轻模糊：可见轻微拖影，灯条边界仍完整
+        t_exp = rng.uniform(0.0006, 0.0014)
+        v_mag = rng.uniform(0.5, 2.2)
+        omega = rng.uniform(2.0, 10.0) * rng.choice([-1.0, 1.0])
+    else:
+        # 15% 中度模糊：肉眼明显有运动感，但钳制位移避免抹除灯条特征
+        t_exp = rng.uniform(0.0010, 0.0020)
+        v_mag = rng.uniform(1.0, 2.8)
+        omega = rng.uniform(4.0, 12.0) * rng.choice([-1.0, 1.0])
+
+    # 平移方向 (以水平移动为主，附带少量竖直/前后分量)
     vx_dir = rng.uniform(-1.0, 1.0)
     vy_dir = rng.uniform(-0.35, 0.35)
     vz_dir = rng.uniform(-0.35, 0.35)
     v_dir = Vector((vx_dir, vy_dir, vz_dir))
     v_dir = v_dir.normalized() if v_dir.length > 1e-6 else Vector((1.0, 0.0, 0.0))
-    delta_trans = v_dir * (v_mag * t_exp)
 
-    # 自转角速度: 0 ~ 20.0 rad/s (绕机器人底盘中心竖直轴旋转，模拟真实 RM 小陀螺；底盘半径约 0.18~0.28m)
-    omega = rng.uniform(0.0, 20.0) * rng.choice([-1.0, 1.0])
+    # 绕机器人底盘中心竖直轴旋转 (底盘半径约 0.18~0.28m)
     spin_radius = rng.uniform(0.18, 0.28)
+    # 钳制总切向位移 <= 11mm (约 1 条小灯条宽度)，避免极端运动抹掉灯条
+    max_disp = 0.011
+    est_disp = (v_mag + abs(omega) * spin_radius) * t_exp
+    if est_disp > max_disp and est_disp > 1e-6:
+        scale = max_disp / est_disp
+        v_mag *= scale
+        omega *= scale
+
+    delta_trans = v_dir * (v_mag * t_exp)
     d_yaw = omega * t_exp
-    d_pitch = rng.uniform(-2.0, 2.0) * t_exp
-    d_roll = rng.uniform(-2.0, 2.0) * t_exp
+    d_pitch = rng.uniform(-1.5, 1.5) * t_exp
+    d_roll = rng.uniform(-1.5, 1.5) * t_exp
 
     # Part 局部 +X 朝前，因此底盘旋转中心在装甲板后方 (-X 方向) spin_radius 处
     pivot_p = center_p + Vector((-spin_radius, 0.0, 0.0))
@@ -311,6 +337,24 @@ def configure_motion_blur_keyframes(
 
     part_obj.animation_data_clear()
     part_obj.rotation_mode = "QUATERNION"
+
+    # 清晰桶或极小位移跳过 3D 运动模糊与关键帧插值，节省子帧开销并保护灯条锐度
+    use_mb = (u_mb >= 0.55) and (est_disp >= 0.0012)
+    if not use_mb:
+        loc, rot, sca = base_matrix.decompose()
+        part_obj.location = loc
+        part_obj.rotation_quaternion = rot
+        part_obj.scale = sca
+        scene.render.use_motion_blur = False
+        scene.frame_set(2)
+        bpy.context.view_layer.update()
+        return {
+            "t_exp_ms": round(t_exp * 1000.0, 3),
+            "v_mps": round(v_mag, 3),
+            "omega_rads": round(omega, 3),
+            "use_mb": False,
+            "frame_matrices": {2: base_matrix},
+        }
 
     # shutter=1.0, position='CENTER' @ frame=2 -> 采样 [1.5, 2.5]
     # 因此 frame=1 放 -1.0*delta, frame=2 放 0, frame=3 放 +1.0*delta -> [1.5, 2.5] 总位移恰好等于 delta!
@@ -346,11 +390,13 @@ def configure_motion_blur_keyframes(
         "t_exp_ms": round(t_exp * 1000.0, 3),
         "v_mps": round(v_mag, 3),
         "omega_rads": round(omega, 3),
+        "use_mb": True,
         "frame_matrices": frame_matrices,
     }
 
 
 def main():
+    t_start = time.perf_counter()
     args = parse_args()
     rng = random.Random(args.seed)
     manifest_path = Path(args.manifest).resolve()
@@ -361,12 +407,14 @@ def main():
     manifest = json.loads(manifest_path.read_text())
 
     scene = bpy.context.scene
-    setup_gpu(scene)
+    setup_gpu(scene, adaptive_threshold=args.adaptive_threshold)
     scene.cycles.samples = args.samples
     scene.render.use_compositing = False
     scene.render.film_transparent = True
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGBA"
+    scene.render.image_settings.compression = max(0, min(100, args.png_compression))
+    use_crop = not args.no_crop
 
     part = bpy.data.objects["Part"]
     cam = bpy.data.objects["相机 | 装甲板"]
@@ -381,8 +429,8 @@ def main():
     cam.data.clip_start = 0.05
     cam.data.clip_end = 50.0
 
-    # Part 局部外灯罩角点与静态转换矩阵
-    corners_local, center_p = get_diffuser_3d_corners(part)
+    # Part 局部 Armor.KP.* 锚点角点与静态转换矩阵
+    corners_local, center_p = get_armor_anchor_corners(part)
     T_p2a = build_part_to_armor_matrix(center_p)
     T_cv2bl = Matrix(
         (
@@ -454,16 +502,16 @@ def main():
             armor_world_pos = base_mat @ center_p
             armor_depth = max(0.25, float(-armor_world_pos.z))
 
-            # [DR-4] 随机景深 (DOF)
-            use_dof = rng.random() < 0.65
+            # [DR-4] 随机景深 (DOF)：收敛概率与光圈下限，避免过度散焦抹掉灯条特征
+            use_dof = rng.random() < 0.45
             cam.data.dof.use_dof = use_dof
             dof_fstop = None
             if use_dof:
-                cam.data.dof.focus_distance = armor_depth * rng.uniform(0.90, 1.12)
-                dof_fstop = round(rng.uniform(4.0, 16.0), 2)
+                cam.data.dof.focus_distance = armor_depth * rng.uniform(0.94, 1.08)
+                dof_fstop = round(rng.uniform(5.6, 16.0), 2)
                 cam.data.dof.aperture_fstop = dof_fstop
 
-            # 投影精确 3D 外灯罩 4 角点 (严格基于曝光中点 frame=2 的 base_mat)
+            # 投影精确 3D Armor.KP.* 4 角点 (严格基于曝光中点 frame=2 的 base_mat)
             gt_kpts_norm = []
             for c_loc in corners_local:
                 c_world = base_mat @ c_loc
@@ -531,6 +579,9 @@ def main():
                                 for fc in fcs:
                                     for kp in fc.keyframe_points:
                                         kp.interpolation = "LINEAR"
+                    scene.render.use_motion_blur = True
+                    scene.render.motion_blur_position = "CENTER"
+                    scene.render.motion_blur_shutter = 1.0
                     scene.frame_set(2)
                     bpy.context.view_layer.update()
                 else:
@@ -553,22 +604,39 @@ def main():
                     occ_bar_bsdf.inputs["Roughness"].default_value = rng.uniform(0.55, 0.92)
                     occ_bar_bsdf.inputs["Metallic"].default_value = rng.uniform(0.03, 0.15)
 
-            # 计算曝光窗口内 Part 包围盒投影，留足运动模糊余量开启 render border 局部渲染
+            # 计算曝光窗口内 Part 包围盒投影，像素对齐并开启 crop_to_border 局部裁剪渲染
             bb_uv = []
             for fm in mb_info["frame_matrices"].values():
                 for c in part.bound_box:
                     bb_uv.append(world_to_camera_view(scene, cam, fm @ Vector(c)))
-            umin = max(0.0, min(v.x for v in bb_uv) - 0.06)
-            umax = min(1.0, max(v.x for v in bb_uv) + 0.06)
-            vmin = max(0.0, min(v.y for v in bb_uv) - 0.07)
-            vmax = min(1.0, max(v.y for v in bb_uv) + 0.07)
+            umin_raw = min(v.x for v in bb_uv)
+            umax_raw = max(v.x for v in bb_uv)
+            vmin_raw = min(v.y for v in bb_uv)
+            vmax_raw = max(v.y for v in bb_uv)
 
+            pad_x = max(28, int(round(w * 0.02)))
+            pad_y = max(28, int(round(h * 0.02)))
+            x0 = max(0, min(w - 16, int(math.floor(umin_raw * w)) - pad_x))
+            x1 = max(x0 + 16, min(w, int(math.ceil(umax_raw * w)) + pad_x))
+            y0 = max(0, min(h - 16, int(math.floor((1.0 - vmax_raw) * h)) - pad_y))
+            y1 = max(y0 + 16, min(h, int(math.ceil((1.0 - vmin_raw) * h)) + pad_y))
+
+            crop_meta = None
             scene.render.use_border = True
-            scene.render.use_crop_to_border = False
-            scene.render.border_min_x = umin
-            scene.render.border_max_x = umax
-            scene.render.border_min_y = vmin
-            scene.render.border_max_y = vmax
+            if use_crop:
+                scene.render.use_crop_to_border = True
+                # 加极小偏置避免 float32 向下截断导致 1px 偏移
+                scene.render.border_min_x = 0.0 if x0 == 0 else (x0 + 0.01) / float(w)
+                scene.render.border_max_x = 1.0 if x1 == w else (x1 + 0.01) / float(w)
+                scene.render.border_min_y = 0.0 if y1 == h else (h - y1 + 0.01) / float(h)
+                scene.render.border_max_y = 1.0 if y0 == 0 else (h - y0 + 0.01) / float(h)
+                crop_meta = {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0, "full_w": w, "full_h": h}
+            else:
+                scene.render.use_crop_to_border = False
+                scene.render.border_min_x = max(0.0, umin_raw - 0.06)
+                scene.render.border_max_x = min(1.0, umax_raw + 0.06)
+                scene.render.border_min_y = max(0.0, vmin_raw - 0.07)
+                scene.render.border_max_y = min(1.0, vmax_raw + 0.07)
 
             # [DR-3] 切换多数字贴纸并随机扰动 PBR 材质与程序化污损
             veh_img_map = {
@@ -654,11 +722,14 @@ def main():
 
             armor_out = dict(armor)
             armor_out["render_rgba"] = str(rgba_path)
+            if crop_meta is not None:
+                armor_out["crop"] = crop_meta
             armor_out["gt_kpts_norm"] = gt_kpts_norm
             armor_out["dr"] = {
                 "t_exp_ms": mb_info["t_exp_ms"],
                 "v_mps": mb_info["v_mps"],
                 "omega_rads": mb_info["omega_rads"],
+                "use_mb": bool(scene.render.use_motion_blur),
                 "dof_fstop": dof_fstop,
                 "num_lights": num_active_lights,
                 "occluded": occluded,
@@ -678,6 +749,7 @@ def main():
         rendered_items.append(
             {
                 "id": item["id"],
+                "track": item.get("track", ""),
                 "orig_img": item["orig_img"],
                 "erased_bg": item["erased_bg"],
                 "width": w,
@@ -688,8 +760,13 @@ def main():
         if (idx + 1) % 15 == 0 or idx + 1 == len(manifest["items"]):
             print(f"[blender_render_3d] Progress {idx + 1}/{len(manifest['items'])}")
 
-    mean_err = sum(reproj_diffs) / max(len(reproj_diffs), 1)
-    print(f"[blender_render_3d] Done! Rendered {len(rendered_items)} frames. Mean 3D->2D alignment diff={mean_err:.2f}px")
+    elapsed_s = time.perf_counter() - t_start
+    total_armors = len(reproj_diffs)
+    mean_err = sum(reproj_diffs) / max(total_armors, 1)
+    print(
+        f"[blender_render_3d] Done! Rendered {len(rendered_items)} frames ({total_armors} armors) in {elapsed_s:.1f}s "
+        f"({elapsed_s / max(total_armors, 1):.3f}s/armor). Mean 3D->2D alignment diff={mean_err:.2f}px"
+    )
     (out_dir / "render_meta.json").write_text(json.dumps({"count": len(rendered_items), "items": rendered_items}, indent=2, ensure_ascii=False))
 
 

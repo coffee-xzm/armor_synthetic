@@ -198,43 +198,45 @@ def setup_dr_materials(part_obj) -> dict:
 
 
 def randomize_materials(handles: dict, rng: random.Random, plan_a3: bool = False):
-    """每帧随机扰动主体黑板、灯罩磨砂和数字贴纸的 PBR 材质与污损参数。"""
+    """每帧随机扰动主体黑板、灯罩磨砂和数字贴纸的 PBR 材质与污损参数。
+    plan_a3=True 时采用“并集扩域”：保留原有分布区间并向外扩展，而非替换原区间。
+    """
     if "body" in handles:
         h = handles["body"]
-        val = rng.uniform(0.002, 0.018) if plan_a3 else rng.uniform(0.005, 0.036)
+        val = rng.uniform(0.002, 0.040) if plan_a3 else rng.uniform(0.005, 0.036)
         h["bsdf"].inputs["Base Color"].default_value = (
             val * rng.uniform(0.9, 1.1),
             val * rng.uniform(0.9, 1.1),
             val * rng.uniform(0.95, 1.18),
             1.0,
         )
-        r_min = rng.uniform(0.35, 0.72) if plan_a3 else rng.uniform(0.28, 0.65)
+        r_min = rng.uniform(0.25, 0.72) if plan_a3 else rng.uniform(0.28, 0.65)
         r_max = min(0.96, r_min + rng.uniform(0.12, 0.32))
         h["map_r"].inputs["To Min"].default_value = r_min
         h["map_r"].inputs["To Max"].default_value = r_max
         h["noise"].inputs["Scale"].default_value = rng.uniform(18.0, 90.0)
-        h["bsdf"].inputs["Specular IOR Level"].default_value = rng.uniform(0.12, 0.55) if plan_a3 else rng.uniform(0.20, 0.85)
-        h["bsdf"].inputs["Coat Weight"].default_value = rng.uniform(0.0, 0.18) if plan_a3 else rng.uniform(0.0, 0.32)
+        h["bsdf"].inputs["Specular IOR Level"].default_value = rng.uniform(0.10, 0.85) if plan_a3 else rng.uniform(0.20, 0.85)
+        h["bsdf"].inputs["Coat Weight"].default_value = rng.uniform(0.0, 0.35) if plan_a3 else rng.uniform(0.0, 0.32)
         h["bump"].inputs["Strength"].default_value = rng.uniform(0.0, 0.07)
 
     if "diffuser" in handles:
         bsdf1 = handles["diffuser"]["bsdf"]
-        bsdf1.inputs["Roughness"].default_value = rng.uniform(0.12, 0.55)
-        bsdf1.inputs["Specular IOR Level"].default_value = rng.uniform(0.28, 0.85)
-        bsdf1.inputs["Coat Weight"].default_value = rng.uniform(0.0, 0.40)
+        bsdf1.inputs["Roughness"].default_value = rng.uniform(0.10, 0.58) if plan_a3 else rng.uniform(0.12, 0.55)
+        bsdf1.inputs["Specular IOR Level"].default_value = rng.uniform(0.24, 0.88) if plan_a3 else rng.uniform(0.28, 0.85)
+        bsdf1.inputs["Coat Weight"].default_value = rng.uniform(0.0, 0.42) if plan_a3 else rng.uniform(0.0, 0.40)
 
     if "sticker" in handles:
         h = handles["sticker"]
         bsdf2 = h["bsdf"]
-        # 抑制贴纸正面镜面过曝（PlanA3 进一步压低底板发灰长尾、拉高数字-底板对比度）
-        bsdf2.inputs["Roughness"].default_value = rng.uniform(0.55, 0.90) if plan_a3 else rng.uniform(0.45, 0.85)
-        bsdf2.inputs["Specular IOR Level"].default_value = rng.uniform(0.06, 0.28) if plan_a3 else rng.uniform(0.12, 0.42)
-        bsdf2.inputs["Coat Weight"].default_value = rng.uniform(0.0, 0.06) if plan_a3 else rng.uniform(0.0, 0.10)
+        # plan_a3 扩展为低对比/偏亮旧板 + 高对比深黑底板并存
+        bsdf2.inputs["Roughness"].default_value = rng.uniform(0.42, 0.92) if plan_a3 else rng.uniform(0.45, 0.85)
+        bsdf2.inputs["Specular IOR Level"].default_value = rng.uniform(0.05, 0.45) if plan_a3 else rng.uniform(0.12, 0.42)
+        bsdf2.inputs["Coat Weight"].default_value = rng.uniform(0.0, 0.12) if plan_a3 else rng.uniform(0.0, 0.10)
         if plan_a3:
-            h["bc"].inputs["Bright"].default_value = rng.uniform(-0.14, 0.02)
-            h["bc"].inputs["Contrast"].default_value = rng.uniform(0.06, 0.32)
-            h["dirt_ramp"].inputs["To Max"].default_value = rng.uniform(0.0, 0.18)
-            dirt_v = rng.uniform(0.008, 0.05)
+            h["bc"].inputs["Bright"].default_value = rng.uniform(-0.16, 0.10)
+            h["bc"].inputs["Contrast"].default_value = rng.uniform(-0.14, 0.36)
+            h["dirt_ramp"].inputs["To Max"].default_value = rng.uniform(0.0, 0.28)
+            dirt_v = rng.uniform(0.006, 0.11)
         else:
             h["bc"].inputs["Bright"].default_value = rng.uniform(-0.10, 0.08)
             h["bc"].inputs["Contrast"].default_value = rng.uniform(-0.12, 0.14)
@@ -445,6 +447,7 @@ def ensure_rig_clones(rig: dict, scene, count: int = 3) -> list[dict]:
     while len(clones) < count:
         idx = len(clones) + 1
         p_dup = bpy.data.objects.new(f"{rig['part'].name}_Cl{idx}", rig["part"].data)
+        p_dup.rotation_mode = "QUATERNION"
         scene.collection.objects.link(p_dup)
         l_dups = []
         for l_orig in rig["leds"]:
@@ -497,9 +500,17 @@ def load_big_armor_rig(big_blend: Path, scene) -> dict:
                 if base_name in bpy.data.materials and bpy.data.materials[base_name] != slot.material:
                     slot.material = bpy.data.materials[base_name]
 
+    # 刷新 depsgraph，确保刚 link 的对象及父子矩阵 matrix_world 已生效（否则 4 个 Armor.KP.* 会全为 0）
+    bpy.context.view_layer.update()
+
     # 计算 Armor.KP.* 局部坐标（兼容重命名）
     inv_p = part_big.matrix_world.inverted()
     corners_local = [inv_p @ emps_big[t].matrix_world.translation for t in ("TL", "BL", "BR", "TR")]
+    span_check = max((corners_local[2] - corners_local[0]).length, (corners_local[3] - corners_local[1]).length)
+    if span_check < 0.05:
+        corners_local = [emps_big[t].location.copy() for t in ("TL", "BL", "BR", "TR")]
+    span_check = max((corners_local[2] - corners_local[0]).length, (corners_local[3] - corners_local[1]).length)
+    assert span_check >= 0.15, f"Big armor KP span too small ({span_check:.4f}m): {corners_local}"
     center_p = sum(corners_local, Vector()) / 4.0
     T_p2a = build_part_to_armor_matrix(center_p)
 
@@ -552,12 +563,20 @@ def place_four_plate_cluster(
         R_rel = Euler((roll_j, pitch_j, yaw_j), "XYZ").to_matrix().to_4x4()
         M_k = base_mat @ T_to_p @ R_rel @ T_from_p
         cl = clones[k]
-        cl["part"].location, cl["part"].rotation_quaternion, cl["part"].scale = M_k.decompose()
         cl["part"].rotation_mode = "QUATERNION"
+        loc, quat, scl = M_k.decompose()
+        cl["part"].location = loc
+        cl["part"].rotation_quaternion = quat
+        cl["part"].scale = scl
         cl["part"].hide_render = False
         for l in cl["leds"]:
             l.hide_render = False
         extra_mats.append(M_k)
+    bpy.context.view_layer.update()
+    for k, M_k in enumerate(extra_mats):
+        mw = clones[k]["part"].matrix_world
+        max_d = max(abs(mw[r][c] - M_k[r][c]) for r in range(4) for c in range(4))
+        assert max_d < 1e-4, f"Clone {k} matrix_world mismatch (max_diff={max_d:.6f})"
     return extra_mats
 
 
@@ -661,14 +680,17 @@ def main():
             cam.data.shift_x = (0.5 * w - float(pnp["cx"])) / float(w)
             cam.data.shift_y = (float(pnp["cy"]) - 0.5 * h) / float(w)
 
-            # 选择小板或大板 (no3/no4 按 60/40 小/大随机化; no1/base 固定大板; no2/outpost/sentry 固定小板)
+            # 选择小板或大板 (backfill 严禁小板强换大板; free_pose/rmuc 中 no1 固定大板, no2/outpost/sentry 固定小板, no3/no4/base 按 big_prob 混合)
             tveh = int(armor.get("target_vehicle", 3))
             armor_size_req = armor.get("armor_size", "auto")
+            is_backfill = (item.get("track") == "backfill_jitter")
             if big_rig is not None:
-                if armor_size_req == "big" or tveh in (1, 6):
+                if armor_size_req == "big":
                     is_big = True
-                elif armor_size_req == "small" or tveh in (0, 2, 5):
+                elif armor_size_req == "small" or is_backfill or tveh in (0, 2, 5):
                     is_big = False
+                elif tveh == 1:
+                    is_big = True
                 else:
                     is_big = rng.random() < float(args.big_prob)
             else:
@@ -705,43 +727,86 @@ def main():
             armor_world_pos = base_mat @ center_p
             armor_depth = max(0.25, float(-armor_world_pos.z))
 
-            # [PlanA3] 可选 4 板刚体簇（仅装甲板, 无外壳），隐藏多余副本后再按概率启用
+            # [PlanA3] 可选 4 板刚体簇（仅装甲板, 无外壳），先清除旧动画并隐藏所有副本，再按概率启用
             for cl in active_rig.get("clones", []):
                 cl["part"].hide_render = True
+                cl["part"].animation_data_clear()
                 for ld in cl["leds"]:
                     ld.hide_render = True
-            extra_plates_out = []
-            extra_frame_mats = []
-            use_multi_plate = (args.multi_plate_prob > 0.0) and (rng.random() < float(args.multi_plate_prob))
+            cand_clones = []
+            # 同一帧已有多个真实槽位 (backfill_jitter) 时，相邻槽位往往属于同一台车，禁用 4 板簇避免附板覆盖另一槽位；
+            # 在 free_pose/rmuc 多目标帧中，先检查全部 3 个附板投影框是否与同帧其他装甲板重叠，有重叠则整体取消 4 板簇。
+            allow_mp = (args.multi_plate_prob > 0.0) and not (is_backfill and len(item["armors"]) > 1)
+            use_multi_plate = allow_mp and (rng.random() < float(args.multi_plate_prob))
+            inv_base_mat = base_mat.inverted()
             if use_multi_plate:
-                spin_r = rng.uniform(0.18, 0.28)
+                spin_r = rng.uniform(0.22, 0.32) if is_big else rng.uniform(0.18, 0.28)
                 e_mats = place_four_plate_cluster(active_rig, scene, base_mat, center_p, rng, spin_r)
-                bpy.context.view_layer.update()
-                for m_k in e_mats:
-                    # 仅标注朝向相机且大部分位于画面内的相邻装甲板
-                    p_center = m_k @ center_p
-                    n_world = (m_k.to_3x3() @ Vector((1.0, 0.0, 0.0))).normalized()
-                    to_cam = (-p_center).normalized()
-                    if n_world.dot(to_cam) > 0.25 and p_center.z < -0.25:
-                        k_e = []
-                        for c_loc in corners_local:
-                            uvw = world_to_camera_view(scene, cam, m_k @ c_loc)
-                            k_e.append([round(float(uvw.x), 6), round(float(1.0 - uvw.y), 6)])
-                        in_cnt = sum(1 for pt in k_e if -0.05 <= pt[0] <= 1.05 and -0.05 <= pt[1] <= 1.05)
-                        if in_cnt >= 3:
-                            xs_e = [pt[0] for pt in k_e]
-                            ys_e = [pt[1] for pt in k_e]
-                            extra_plates_out.append({
-                                "gt_kpts_norm": k_e,
-                                "gt_bbox_norm": [
-                                    round((min(xs_e) + max(xs_e)) * 0.5, 6),
-                                    round((min(ys_e) + max(ys_e)) * 0.5, 6),
-                                    round(max(xs_e) - min(xs_e), 6),
-                                    round(max(ys_e) - min(ys_e), 6),
-                                ],
-                                "armor_size": "big" if is_big else "small",
-                            })
-                            extra_frame_mats.append(m_k)
+                clones_all = active_rig.get("clones", [])
+                cluster_collides = False
+                if len(item["armors"]) > 1:
+                    pad_c = max(24.0, 0.03 * float(w))
+                    other_boxes = []
+                    for oj, oa in enumerate(item["armors"]):
+                        if oj == a_idx:
+                            continue
+                        ok_px = oa["orig_kpts_px"]
+                        oxs = [pt[0] for pt in ok_px]
+                        oys = [pt[1] for pt in ok_px]
+                        ow_h = 0.5 * (max(oxs) - min(oxs))
+                        oh_h = 0.5 * (max(oys) - min(oys))
+                        # 预留大板 1.75x 外扩安全边界，防止另一装甲板被渲染为大板时发生碰撞
+                        other_boxes.append((
+                            min(oxs) - 0.5 * ow_h - pad_c,
+                            min(oys) - 0.5 * oh_h - pad_c,
+                            max(oxs) + 0.5 * ow_h + pad_c,
+                            max(oys) + 0.5 * oh_h + pad_c,
+                        ))
+                    for m_k in e_mats:
+                        c_uv = [world_to_camera_view(scene, cam, m_k @ Vector(c)) for c in active_part.bound_box]
+                        cx0 = min(v.x for v in c_uv) * float(w)
+                        cx1 = max(v.x for v in c_uv) * float(w)
+                        cy0 = (1.0 - max(v.y for v in c_uv)) * float(h)
+                        cy1 = (1.0 - min(v.y for v in c_uv)) * float(h)
+                        for bx0, by0, bx1, by1 in other_boxes:
+                            if not (cx1 < bx0 or cx0 > bx1 or cy1 < by0 or cy0 > by1):
+                                cluster_collides = True
+                                break
+                        if cluster_collides:
+                            break
+                if cluster_collides:
+                    for cl in clones_all:
+                        cl["part"].hide_render = True
+                        cl["part"].animation_data_clear()
+                        for ld in cl["leds"]:
+                            ld.hide_render = True
+                    use_multi_plate = False
+                else:
+                    # 同步写入与主板一致的 1/2/3 帧运动模糊关键帧，消除主板模糊/附板静止伪影
+                    if mb_info.get("use_mb"):
+                        for k, m_k in enumerate(e_mats):
+                            cl_part = clones_all[k]["part"]
+                            cl_part.rotation_mode = "QUATERNION"
+                            for frame, mf_prim in mb_info["frame_matrices"].items():
+                                m_rel = mf_prim @ inv_base_mat
+                                m_kf = m_rel @ m_k
+                                loc_k, quat_k, scl_k = m_kf.decompose()
+                                cl_part.location = loc_k
+                                cl_part.rotation_quaternion = quat_k
+                                cl_part.scale = scl_k
+                                cl_part.keyframe_insert(data_path="location", frame=frame)
+                                cl_part.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+                                cl_part.keyframe_insert(data_path="scale", frame=frame)
+                            if cl_part.animation_data and cl_part.animation_data.action:
+                                fcs_k = getattr(cl_part.animation_data.action, "fcurves", None)
+                                if fcs_k is not None:
+                                    for fc in fcs_k:
+                                        for kp in fc.keyframe_points:
+                                            kp.interpolation = "LINEAR"
+                        scene.frame_set(2)
+                    bpy.context.view_layer.update()
+                    for k, m_k in enumerate(e_mats):
+                        cand_clones.append((k, clones_all[k], m_k))
 
             # [DR-4] 随机景深 (DOF)：收敛概率与光圈下限，避免过度散焦抹掉灯条特征
             use_dof = rng.random() < 0.45
@@ -844,15 +909,109 @@ def main():
                     occ_bar_bsdf.inputs["Base Color"].default_value = (ov, ov, ov * 1.08, 1.0)
                     occ_bar_bsdf.inputs["Roughness"].default_value = rng.uniform(0.55, 0.92)
                     occ_bar_bsdf.inputs["Metallic"].default_value = rng.uniform(0.03, 0.15)
+                    bpy.context.view_layer.update()
+
+            # [PlanA3] 在遮挡物摆放完成后，基于显式可见物体 obj.ray_cast 校验 4 板簇附板遮挡与可见性
+            extra_plates_out = []
+            extra_frame_mats = []
+            if cand_clones:
+                scene.frame_set(2)
+                bpy.context.view_layer.update()
+                vis_ray_objs = [active_part] + list(active_rig["leds"])
+                for _, cl_d, _ in cand_clones:
+                    vis_ray_objs.append(cl_d["part"])
+                    vis_ray_objs.extend(cl_d["leds"])
+                if not occ_bar.hide_render:
+                    vis_ray_objs.append(occ_bar)
+                for sp in occ_pellets:
+                    if not sp.hide_render:
+                        vis_ray_objs.append(sp)
+                obj_inv_mats = [(o, o.matrix_world.inverted()) for o in vis_ray_objs]
+                cam_origin = Vector((0.0, 0.0, 0.0))
+
+                for _, cl_d, m_k in cand_clones:
+                    p_center = m_k @ center_p
+                    n_world = (m_k.to_3x3() @ Vector((1.0, 0.0, 0.0))).normalized()
+                    to_cam = (-p_center).normalized()
+                    if n_world.dot(to_cam) < 0.40 or p_center.z >= -0.25:
+                        continue
+                    k_e = []
+                    for c_loc in corners_local:
+                        uvw = world_to_camera_view(scene, cam, m_k @ c_loc)
+                        k_e.append([round(float(uvw.x), 6), round(float(1.0 - uvw.y), 6)])
+                    # 要求 4 角点都在画面内 (轻微容差 -0.02..1.02)，避免裁切边缘碎框
+                    if not all(-0.02 <= pt[0] <= 1.02 and -0.02 <= pt[1] <= 1.02 for pt in k_e):
+                        continue
+                    k_px_e = [[pt[0] * w, pt[1] * h] for pt in k_e]
+                    ew = 0.5 * (
+                        math.hypot(k_px_e[3][0] - k_px_e[0][0], k_px_e[3][1] - k_px_e[0][1])
+                        + math.hypot(k_px_e[2][0] - k_px_e[1][0], k_px_e[2][1] - k_px_e[1][1])
+                    )
+                    eh = 0.5 * (
+                        math.hypot(k_px_e[1][0] - k_px_e[0][0], k_px_e[1][1] - k_px_e[0][1])
+                        + math.hypot(k_px_e[2][0] - k_px_e[3][0], k_px_e[2][1] - k_px_e[3][1])
+                    )
+                    ear = ew / max(eh, 1e-3)
+                    if ew < 13.0 or eh < 10.0 or ear < 0.70:
+                        continue
+                    # 5 点射线遮挡校验：中心 + 4 个内缩 20% 的角点
+                    self_objs = {cl_d["part"], *cl_d["leds"]}
+                    sample_pts_w = [p_center] + [
+                        m_k @ (center_p.lerp(c_loc, 0.80)) for c_loc in corners_local
+                    ]
+                    vis_count = 0
+                    center_vis = False
+                    for sp_idx, pt_w in enumerate(sample_pts_w):
+                        d_vec = pt_w - cam_origin
+                        dist_pt = d_vec.length
+                        if dist_pt < 1e-4:
+                            continue
+                        d_dir = d_vec / dist_pt
+                        blocked = False
+                        for o, o_inv in obj_inv_mats:
+                            if o in self_objs:
+                                continue
+                            orig_l = o_inv @ cam_origin
+                            dir_l = (o_inv.to_3x3() @ d_dir)
+                            dir_len = dir_l.length
+                            if dir_len < 1e-6:
+                                continue
+                            hit, loc_l, _norm_l, _fi = o.ray_cast(orig_l, dir_l / dir_len, distance=(dist_pt - 0.012) * dir_len)
+                            if hit:
+                                blocked = True
+                                break
+                        if not blocked:
+                            vis_count += 1
+                            if sp_idx == 0:
+                                center_vis = True
+                    if not center_vis or vis_count < 4:
+                        continue
+                    xs_e = [pt[0] for pt in k_e]
+                    ys_e = [pt[1] for pt in k_e]
+                    extra_plates_out.append({
+                        "gt_kpts_norm": k_e,
+                        "gt_bbox_norm": [
+                            round((min(xs_e) + max(xs_e)) * 0.5, 6),
+                            round((min(ys_e) + max(ys_e)) * 0.5, 6),
+                            round(max(xs_e) - min(xs_e), 6),
+                            round(max(ys_e) - min(ys_e), 6),
+                        ],
+                        "armor_size": "big" if is_big else "small",
+                        "cos_view": round(float(n_world.dot(to_cam)), 4),
+                        "vis_rays": vis_count,
+                    })
+                    extra_frame_mats.append(m_k)
 
             # 计算曝光窗口内 Part (+ 相邻可见板) 包围盒投影，像素对齐并开启 crop_to_border 局部裁剪渲染
             bb_uv = []
             for fm in mb_info["frame_matrices"].values():
                 for c in active_part.bound_box:
                     bb_uv.append(world_to_camera_view(scene, cam, fm @ Vector(c)))
-            for fm in extra_frame_mats:
-                for c in active_part.bound_box:
-                    bb_uv.append(world_to_camera_view(scene, cam, fm @ Vector(c)))
+            for m_k in extra_frame_mats:
+                for mf_prim in mb_info["frame_matrices"].values():
+                    m_kf = (mf_prim @ inv_base_mat) @ m_k
+                    for c in active_part.bound_box:
+                        bb_uv.append(world_to_camera_view(scene, cam, m_kf @ Vector(c)))
             umin_raw = min(v.x for v in bb_uv)
             umax_raw = max(v.x for v in bb_uv)
             vmin_raw = min(v.y for v in bb_uv)
@@ -906,12 +1065,16 @@ def main():
                 mat_handles["sticker"]["tex_img"].image = bpy.data.images[img_name]
             randomize_materials(mat_handles, rng, plan_a3=args.plan_a3)
 
-            # 应用基础曝光 + 轻微随机抖动 (PlanA3 增加亮场馆曝光桶)
+            # 应用基础曝光 + 轻微随机抖动 (PlanA3 扩域：常规 + 亮场馆过曝 + 低光暗室三桶并存)
             amb_r, amb_g, amb_b = opt["ambient_rgb"]
             lscale = float(opt["light_scale"])
             exp_val = float(opt["exposure"]) + rng.uniform(-0.35, 0.35)
-            if args.plan_a3 and rng.random() < 0.30:
-                exp_val += rng.uniform(0.35, 0.95)
+            if args.plan_a3:
+                u_exp = rng.random()
+                if u_exp < 0.30:
+                    exp_val += rng.uniform(0.35, 1.00)
+                elif u_exp < 0.50:
+                    exp_val -= rng.uniform(0.25, 0.75)
             scene.view_settings.exposure = exp_val
 
             if bg_node is not None:
@@ -960,17 +1123,25 @@ def main():
             if em_node is not None:
                 tcol = int(armor["target_color"])
                 if tcol == 2:
-                    em_node.inputs[0].default_value = (0.05, 0.05, 0.05, 1.0)
+                    if args.plan_a3:
+                        gv = rng.uniform(0.02, 0.14)
+                        em_node.inputs[0].default_value = (gv, gv * rng.uniform(0.95, 1.05), gv * rng.uniform(0.95, 1.08), 1.0)
+                    else:
+                        em_node.inputs[0].default_value = (0.05, 0.05, 0.05, 1.0)
                     em_node.inputs[1].default_value = 0.0
                 else:
-                    em_str = float(rng.uniform(2200.0, 6200.0)) * (2.0 ** (-exp_val - 2.5)) * 0.72
-                    em_str = max(1000.0, min(em_str, 9500.0))
+                    em_lo, em_hi = (1600.0, 7200.0) if args.plan_a3 else (2200.0, 6200.0)
+                    em_str = float(rng.uniform(em_lo, em_hi)) * (2.0 ** (-exp_val - 2.5)) * 0.72
+                    em_str = max(700.0 if args.plan_a3 else 1000.0, min(em_str, 11000.0 if args.plan_a3 else 9500.0))
                     if tcol == 0:
-                        em_node.inputs[0].default_value = (1.0, rng.uniform(0.008, 0.032), rng.uniform(0.001, 0.008), 1.0)
+                        if args.plan_a3:
+                            em_node.inputs[0].default_value = (1.0, rng.uniform(0.006, 0.095), rng.uniform(0.001, 0.025), 1.0)
+                        else:
+                            em_node.inputs[0].default_value = (1.0, rng.uniform(0.008, 0.032), rng.uniform(0.001, 0.008), 1.0)
                     else:
                         if args.plan_a3:
-                            # PlanA3: 向真实电光青蓝偏移并做色相抖动
-                            em_node.inputs[0].default_value = (rng.uniform(0.004, 0.020), rng.uniform(0.22, 0.52), 1.0, 1.0)
+                            # PlanA3 扩域：连续覆盖深蓝紫 (0.08) 到电光青蓝 (0.62)
+                            em_node.inputs[0].default_value = (rng.uniform(0.003, 0.045), rng.uniform(0.08, 0.62), 1.0, 1.0)
                         else:
                             em_node.inputs[0].default_value = (rng.uniform(0.006, 0.025), rng.uniform(0.08, 0.22), 1.0, 1.0)
                     em_node.inputs[1].default_value = em_str

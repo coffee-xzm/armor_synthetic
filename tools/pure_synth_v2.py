@@ -110,9 +110,27 @@ def sample_vehicle_and_color(
     off_prob: float,
     no3_prob: float = 0.40,
     boost_hard: bool = False,
+    uniform_7cls: bool = False,
+    allow_no1: bool = True,
+    no1_weight: float = 0.0,
 ) -> tuple[int, int]:
-    """采样小装甲板车辆类别 (0,2,3,4,5,6) 与颜色 (0=red,1=blue,2=gray_off)。"""
-    if rng.random() < no3_prob:
+    """采样装甲板车辆类别与颜色 (0=red,1=blue,2=gray_off)。
+    uniform_7cls=True 时对全 7 类 {0,1,2,3,4,5,6} 均匀采样 (PlanA3)；
+    allow_no1=False 用于 backfill_jitter（防止小板供体被强行指定为固定大板的 no1）；
+    no1_weight>0 用于 free_pose/rmuc 补偿 backfill 缺失的 no1，保持全局 7 类近似均衡。
+    """
+    if uniform_7cls:
+        if not allow_no1:
+            veh = rng.choice([0, 2, 3, 4, 5, 6])
+        elif no1_weight > 0.0:
+            other_w = max(1e-6, (1.0 - no1_weight) / 6.0)
+            veh = rng.choices(
+                [0, 1, 2, 3, 4, 5, 6],
+                weights=[other_w, no1_weight, other_w, other_w, other_w, other_w, other_w],
+            )[0]
+        else:
+            veh = rng.choice([0, 1, 2, 3, 4, 5, 6])
+    elif rng.random() < no3_prob:
         veh = 3
     elif boost_hard:
         veh = rng.choices([0, 2, 4, 5, 6], weights=[0.13, 0.24, 0.26, 0.24, 0.13])[0]
@@ -139,6 +157,7 @@ def sample_free_pose_armors(
     stats_col: dict[int, int],
     stats_yaw: list[float],
     stats_diag: list[float],
+    no1_weight: float = 0.0,
 ) -> list[dict]:
     """在任意背景图上采样 1-3 块自由位姿小装甲板 (用于 Track B XJTLU 与 Track C RMUC 反事实正样本)。"""
     fx = fy = float(max(w, h)) * rng.uniform(1.00, 1.32)
@@ -146,6 +165,7 @@ def sample_free_pose_armors(
     n_armors = rng.choices([1, 2, 3], weights=[0.42, 0.40, 0.18])[0]
     boost = bool(getattr(args, "boost_hard", False))
     no3_prob = float(getattr(args, "no3_prob", 0.40))
+    uniform_7cls = bool(getattr(args, "uniform_7cls", False))
     max_diag_frac = 0.62 if boost else 0.55
 
     placed_boxes = []
@@ -158,19 +178,19 @@ def sample_free_pose_armors(
                     ay = rng.uniform(0.0, 15.0)
                 elif u_y < 0.38:
                     ay = rng.uniform(15.0, 30.0)
-                elif u_y < 0.66:
+                elif u_y < 0.68:
                     ay = rng.uniform(30.0, 48.0)
                 else:
-                    ay = rng.uniform(48.0, 70.0)
+                    ay = rng.uniform(48.0, 62.0)
             else:
                 if u_y < 0.22:
                     ay = rng.uniform(0.0, 15.0)
                 elif u_y < 0.48:
                     ay = rng.uniform(15.0, 30.0)
-                elif u_y < 0.76:
+                elif u_y < 0.78:
                     ay = rng.uniform(30.0, 48.0)
                 else:
-                    ay = rng.uniform(48.0, 68.0)
+                    ay = rng.uniform(48.0, 60.0)
             yaw = ay * rng.choice([-1.0, 1.0])
             pitch = rng.uniform(-16.0, 24.0)
             roll = rng.uniform(-12.0, 12.0) if rng.random() < 0.80 else rng.uniform(-28.0, 28.0)
@@ -197,7 +217,7 @@ def sample_free_pose_armors(
             ty = (v_px - cy) * z / fy
             t_vec = np.array([tx, ty, z], dtype=np.float64)
             R_mat = euler_to_rot_cv(yaw, pitch, roll)
-            if R_mat[2, 2] <= 0.12:
+            if R_mat[2, 2] <= 0.34:
                 continue
 
             proj = project_small_armor(R_mat, t_vec, fx, fy, cx, cy)
@@ -234,7 +254,14 @@ def sample_free_pose_armors(
                 "var": patch.reshape(-1, 3).var(axis=0).astype(np.float64),
             }
             optical = s3d.estimate_optical_seeds(erased, proj, patch_stats)
-            tveh, tcol = sample_vehicle_and_color(rng, args.off_prob, no3_prob=no3_prob, boost_hard=boost)
+            tveh, tcol = sample_vehicle_and_color(
+                rng,
+                args.off_prob,
+                no3_prob=no3_prob,
+                boost_hard=boost,
+                uniform_7cls=uniform_7cls,
+                no1_weight=no1_weight,
+            )
             stats_veh[tveh] += 1
             stats_col[tcol] += 1
             n = -R_mat[:, 2]
@@ -433,7 +460,7 @@ def prepare(args):
         print(f"[prepare_v2] Extended {len(unique_bf_entries)} unique clean frames -> {len(selected_bf)} via re-randomized passes")
 
     manifest_items = []
-    stats_veh = {k: 0 for k in (0, 2, 3, 4, 5, 6)}
+    stats_veh = {k: 0 for k in (0, 1, 2, 3, 4, 5, 6)}
     stats_col = {0: 0, 1: 0, 2: 0}
     stats_yaw = []
     stats_diag = []
@@ -488,7 +515,12 @@ def prepare(args):
                 k_use = k_px
 
             tveh, tcol = sample_vehicle_and_color(
-                rng, args.off_prob, no3_prob=args.no3_prob, boost_hard=args.boost_hard
+                rng,
+                args.off_prob,
+                no3_prob=args.no3_prob,
+                boost_hard=args.boost_hard,
+                uniform_7cls=bool(getattr(args, "uniform_7cls", False)),
+                allow_no1=False,
             )
             stats_veh[tveh] += 1
             stats_col[tcol] += 1
@@ -527,6 +559,18 @@ def prepare(args):
                 "height": h,
                 "armors": armors_meta,
             }
+        )
+
+    # 计算 Track B/C 补偿权重：因 Track A (backfill_jitter) 严禁分配固定大板的 no1，
+    # 在 uniform_7cls 下提高 free_pose/rmuc 中 no1 的采样概率以保持全局 7 类近似均衡。
+    no1_weight = 0.0
+    if bool(getattr(args, "uniform_7cls", False)):
+        n_bf_armors = len(stats_yaw)
+        n_free_est = max(1.0, (args.n_free + args.n_rmuc_pos) * 1.60)
+        no1_weight = min(0.45, max(1.0 / 7.0, (1.0 + n_bf_armors / n_free_est) / 7.0))
+        print(
+            f"[prepare_v2] Track A armors={n_bf_armors} (no1 excluded), "
+            f"compensating Track B/C no1_weight={no1_weight:.4f}"
         )
 
     # ---------------- Track B: 自由位姿多目标 3D 合成 (打破正对与近距偏置) ----------------
@@ -575,7 +619,7 @@ def prepare(args):
             continue
 
         armors_meta = sample_free_pose_armors(
-            erased, w, h, rng, args, "free_pose", stats_veh, stats_col, stats_yaw, stats_diag
+            erased, w, h, rng, args, "free_pose", stats_veh, stats_col, stats_yaw, stats_diag, no1_weight=no1_weight
         )
         if not armors_meta:
             continue
@@ -619,7 +663,7 @@ def prepare(args):
                 continue
             rh, rw = im_r.shape[:2]
             armors_meta = sample_free_pose_armors(
-                im_r, rw, rh, rng, args, "rmuc_free_pose", stats_veh, stats_col, stats_yaw, stats_diag
+                im_r, rw, rh, rng, args, "rmuc_free_pose", stats_veh, stats_col, stats_yaw, stats_diag, no1_weight=no1_weight
             )
             if not armors_meta:
                 continue
@@ -669,6 +713,43 @@ def prepare(args):
     }
     (exp_v2 / "prepare_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
     print("[prepare_v2] Done:", json.dumps(summary, ensure_ascii=False))
+
+
+def check_armor_pattern_visible(
+    img_bgr: np.ndarray,
+    kpts_norm: np.ndarray,
+    min_w: float = 10.5,
+    min_h: float = 8.0,
+    min_area: float = 100.0,
+    min_ar: float = 0.65,
+    max_sat_frac: float = 0.78,
+    min_contrast: float = 16.0,
+) -> tuple[bool, str]:
+    """检查合成后装甲板中心图案是否具备基本可见性与可读性 (防极端侧视细条/强光过曝白块/完全遮挡)。"""
+    h, w = img_bgr.shape[:2]
+    kp = np.asarray(kpts_norm, dtype=np.float32) * np.array([w, h], dtype=np.float32)
+    if kp.shape != (4, 2):
+        return False, "bad_shape"
+    ew = 0.5 * (float(np.linalg.norm(kp[3] - kp[0])) + float(np.linalg.norm(kp[2] - kp[1])))
+    eh = 0.5 * (float(np.linalg.norm(kp[1] - kp[0])) + float(np.linalg.norm(kp[2] - kp[3])))
+    area = float(cv2.contourArea(kp.reshape(-1, 1, 2)))
+    if ew < min_w or eh < min_h or area < min_area:
+        return False, f"tiny(w={ew:.1f},h={eh:.1f},a={area:.0f})"
+    if ew / max(eh, 1e-3) < min_ar:
+        return False, f"slit(ar={ew / max(eh, 1e-3):.2f})"
+
+    # 仅采样左右灯条之间的中心贴纸区域 (TL, BL, BR, TR -> 透视校正到 24x24)
+    dst = np.array([[0.0, 0.0], [0.0, 23.0], [23.0, 23.0], [23.0, 0.0]], dtype=np.float32)
+    H = cv2.getPerspectiveTransform(kp, dst)
+    patch = cv2.warpPerspective(img_bgr, H, (24, 24), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    inner = cv2.cvtColor(patch[2:22, 4:20], cv2.COLOR_BGR2GRAY)
+    sat_frac = float((inner >= 238).mean())
+    if sat_frac > max_sat_frac:
+        return False, f"blown(sat={sat_frac:.2f})"
+    p5, p95 = np.percentile(inner, [5, 95])
+    if float(p95 - p5) < min_contrast:
+        return False, f"low_contrast(c={float(p95 - p5):.1f})"
+    return True, "ok"
 
 
 def composite(args):
@@ -755,17 +836,31 @@ def composite(args):
     total_items = len(render_meta["items"])
     preview_stride = max(1, total_items // 9)
     count = 0
+    dropped_frames_vis = 0
+    dropped_extra_vis = 0
+    dropped_frames_vis_by_color: dict[str, int] = {"0": 0, "1": 0, "2": 0}
+    dropped_frames_vis_by_reason: dict[str, int] = {}
+    dropped_extra_vis_by_color: dict[str, int] = {"0": 0, "1": 0, "2": 0}
     track_counts: dict[str, int] = {}
     for item in render_meta["items"]:
         bg = cv2.imread(item["erased_bg"])
         if bg is None:
             continue
         comp = bg.copy()
+        ch_img, cw_img = comp.shape[:2]
         ulm_objs = []
-        for armor in item["armors"]:
+        is_primary_flags = []
+        obj_pass_idx = []
+        pass_alpha_list: list[tuple[np.ndarray, dict | None]] = []
+        for a_pass_i, armor in enumerate(item["armors"]):
             fg_rgba = cv2.imread(armor["render_rgba"], cv2.IMREAD_UNCHANGED)
             if fg_rgba is None:
                 continue
+            if fg_rgba.ndim == 3 and fg_rgba.shape[2] == 4:
+                pass_alpha_list.append((fg_rgba[:, :, 3] > 64, armor.get("crop")))
+            else:
+                pass_alpha_list.append((np.zeros((1, 1), dtype=bool), armor.get("crop")))
+            cur_p_idx = len(pass_alpha_list) - 1
             comp = s3d.composite_single_frame(
                 comp,
                 fg_rgba,
@@ -783,14 +878,55 @@ def composite(args):
             tveh = int(armor.get("target_vehicle", 3))
             tcol = int(armor["target_color"])
             ulm_objs.append((tcol, tveh, armor["gt_bbox_norm"], kpts))
+            is_primary_flags.append(True)
+            obj_pass_idx.append(cur_p_idx)
             for ep in armor.get("extra_plates", []):
                 ek = np.clip(np.array(ep["gt_kpts_norm"], dtype=np.float64), 0.0, 1.0)
                 ulm_objs.append((tcol, tveh, ep["gt_bbox_norm"], ek))
+                is_primary_flags.append(False)
+                obj_pass_idx.append(cur_p_idx)
 
         if not ulm_objs:
             continue
 
-        if getattr(args, "hikrobot_cam", False):
+        # 跨渲染 pass 防覆盖校验：若后续贴入的装甲板 RGBA 掩膜覆盖了前面已贴入目标 >20% 面积，直接丢弃该帧
+        cross_pass_occluded = False
+        if len(pass_alpha_list) > 1:
+            later_union = np.zeros((ch_img, cw_img), dtype=np.uint8)
+            for pi in range(len(pass_alpha_list) - 1, -1, -1):
+                for obj, p_i in zip(ulm_objs, obj_pass_idx):
+                    if p_i != pi:
+                        continue
+                    kp_px = np.round(obj[3] * np.array([cw_img, ch_img], dtype=np.float64)).astype(np.int32)
+                    x0 = max(0, int(kp_px[:, 0].min()))
+                    y0 = max(0, int(kp_px[:, 1].min()))
+                    x1 = min(cw_img, int(kp_px[:, 0].max()) + 1)
+                    y1 = min(ch_img, int(kp_px[:, 1].max()) + 1)
+                    if x1 <= x0 or y1 <= y0:
+                        continue
+                    pm = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+                    cv2.fillConvexPoly(pm, kp_px - np.array([x0, y0], dtype=np.int32), 1)
+                    area_p = int(pm.sum())
+                    if area_p > 0:
+                        cov = int((pm & later_union[y0:y1, x0:x1]).sum())
+                        if cov / float(area_p) > 0.20:
+                            cross_pass_occluded = True
+                            break
+                if cross_pass_occluded:
+                    break
+                am, crop_m = pass_alpha_list[pi]
+                if crop_m is not None:
+                    cx0, cy0 = int(crop_m["x"]), int(crop_m["y"])
+                    ah, aw = am.shape[:2]
+                    later_union[cy0 : cy0 + ah, cx0 : cx0 + aw] |= am.astype(np.uint8)
+                elif am.shape[:2] == (ch_img, cw_img):
+                    later_union |= am.astype(np.uint8)
+        if cross_pass_occluded:
+            dropped_frames_vis += 1
+            dropped_frames_vis_by_reason["cross_pass_occ"] = dropped_frames_vis_by_reason.get("cross_pass_occ", 0) + 1
+            continue
+
+        if getattr(args, "hikrobot_cam", False) and (rng.random() < float(getattr(args, "hikrobot_prob", 1.0))):
             k_list = [o[3].tolist() for o in ulm_objs]
             comp, k_list_new = s3d.apply_hikrobot_pipeline(comp, k_list, rng)
             new_ulm_objs = []
@@ -805,6 +941,38 @@ def composite(args):
                 ]
                 new_ulm_objs.append((tcol, tveh, nb, ka))
             ulm_objs = new_ulm_objs
+
+        # [PlanA3] 合成后图案可见性检查：主装甲不可辨认则整帧跳过，相邻附板不可辨认则移除该标签
+        # 对灭灯灰板 (target_color == 2) 放宽对比度阈值 (16.0 -> 8.0)，避免系统性误杀有效灰板样本
+        if bool(getattr(args, "plan_a3", False)):
+            drop_frame = False
+            drop_col = "0"
+            drop_reason = "unknown"
+            kept_objs = []
+            for obj, is_prim in zip(ulm_objs, is_primary_flags):
+                eff_min_contrast = 8.0 if int(obj[0]) == 2 else 16.0
+                ok_vis, _reason = check_armor_pattern_visible(comp, obj[3], min_contrast=eff_min_contrast)
+                if not ok_vis:
+                    ckey = str(int(obj[0]))
+                    rkey = _reason.split("(", 1)[0]
+                    if is_prim:
+                        drop_frame = True
+                        drop_col = ckey
+                        drop_reason = rkey
+                        break
+                    dropped_extra_vis += 1
+                    dropped_extra_vis_by_color[ckey] = dropped_extra_vis_by_color.get(ckey, 0) + 1
+                    continue
+                kept_objs.append(obj)
+            if drop_frame or not kept_objs:
+                dropped_frames_vis += 1
+                if not drop_frame:
+                    drop_col = str(int(ulm_objs[0][0]))
+                    drop_reason = "empty"
+                dropped_frames_vis_by_color[drop_col] = dropped_frames_vis_by_color.get(drop_col, 0) + 1
+                dropped_frames_vis_by_reason[drop_reason] = dropped_frames_vis_by_reason.get(drop_reason, 0) + 1
+                continue
+            ulm_objs = kept_objs
 
         if args.degrade_v3b:
             jpeg_q = int(rng.integers(78, 96))
@@ -926,6 +1094,11 @@ def composite(args):
     comp_stats = {
         "pos_total": count,
         "pos_by_track": track_counts,
+        "dropped_frames_vis": dropped_frames_vis,
+        "dropped_frames_vis_by_color": dropped_frames_vis_by_color,
+        "dropped_frames_vis_by_reason": dropped_frames_vis_by_reason,
+        "dropped_extra_vis": dropped_extra_vis,
+        "dropped_extra_vis_by_color": dropped_extra_vis_by_color,
         "neg_total": neg_written,
         "neg_by_source": neg_source_counts,
         "train_total": count + neg_written,
@@ -1252,6 +1425,7 @@ def main():
     p_prep.add_argument("--allow-repeat", action="store_true", help="干净唯一帧不足时允许新随机化二次采样补足数量")
     p_prep.add_argument("--off-prob", type=float, default=0.10)
     p_prep.add_argument("--no3-prob", type=float, default=0.40, help="3 号步兵采样占比 (默认 0.40；Plan A 建议 0.28)")
+    p_prep.add_argument("--uniform-7cls", action="store_true", help="对全 7 类 {0,1,2,3,4,5,6} (含 1 号英雄) 等概率均匀采样")
     p_prep.add_argument("--boost-hard", action="store_true", help="加密 >45° 大侧角、>110px 近距过曝大板、<35px 小目标及 no2/outpost")
     p_prep.add_argument("--rmuc-bg-dir", type=str, default="", help="Track C 反事实 RMUC Mode B 背景目录 (严禁含 val)")
     p_prep.add_argument("--n-rmuc-pos", type=int, default=0, help="Track C 反事实 RMUC 正样本数量")
@@ -1264,6 +1438,7 @@ def main():
     p_comp.add_argument("--degrade-v3b", action="store_true")
     p_comp.add_argument("--plan-a3", action="store_true", help="启用 PlanA3 光学/对比度/电光青蓝灯条/放松光晕掩码")
     p_comp.add_argument("--hikrobot-cam", action="store_true", help="启用 HikRobot 全局快门 BayerRG8 + 径向畸变(同步映射KP) + 连续AWB")
+    p_comp.add_argument("--hikrobot-prob", type=float, default=1.0, help="应用 HikRobot ISP 管线的概率 (默认 1.0；PlanA3 扩域建议 0.55)")
     p_comp.add_argument("--clean-val", action="store_true", help="验证集剔除 1 号与大装甲板目标")
     p_comp.add_argument("--val-max-ar", type=float, default=3.0)
     p_comp.add_argument("--no-ar-filter", action="store_true", help="禁用验证集 W/H 宽高比过滤")
@@ -1301,8 +1476,6 @@ def main():
     if getattr(args, "no_ar_filter", False):
         if hasattr(args, "max_ar"):
             args.max_ar = 99.0
-        if hasattr(args, "val_max_ar"):
-            args.val_max_ar = 99.0
     if args.cmd == "prepare":
         prepare(args)
     elif args.cmd == "composite":

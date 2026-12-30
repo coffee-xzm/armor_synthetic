@@ -616,11 +616,16 @@ def apply_hikrobot_pipeline(
         xs = (np.arange(w, dtype=np.float32) - cx) / f
         ys = (np.arange(h, dtype=np.float32) - cy) / f
         xg, yg = np.meshgrid(xs, ys)
-        r2 = xg * xg + yg * yg
-        # 正向畸变因子 s = 1 + k1*r^2 + k2*r^4 -> 逆向采样近似除以 s
-        denom = np.clip(1.0 + k1 * r2 + k2 * r2 * r2, 0.70, 1.35)
-        map_x = (xg / denom) * f + cx
-        map_y = (yg / denom) * f + cy
+        # 6 次不动点迭代求精确逆映射，将角落误差从 ~2.4px 压至 <0.001px (实测 0.0004px)
+        xu = xg.copy()
+        yu = yg.copy()
+        for _ in range(6):
+            r2 = xu * xu + yu * yu
+            denom = np.clip(1.0 + k1 * r2 + k2 * r2 * r2, 0.70, 1.35)
+            xu = xg / denom
+            yu = yg / denom
+        map_x = xu * f + cx
+        map_y = yu * f + cy
         out = cv2.remap(out, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
         # 同步将归一化 4 角点 GT 从理想像素正向映射到畸变后像素
@@ -658,8 +663,8 @@ def apply_hikrobot_pipeline(
         bayer[0::2, 1::2] = rgb[0:h_even:2, 1:w_even:2, 1]
         bayer[1::2, 0::2] = rgb[1:h_even:2, 0:w_even:2, 1]
         bayer[1::2, 1::2] = rgb[1:h_even:2, 1:w_even:2, 2]
-        rgb_demosaic = cv2.cvtColor(bayer, cv2.COLOR_BayerRG2RGB)
-        bgr_demosaic = cv2.cvtColor(rgb_demosaic, cv2.COLOR_RGB2BGR)
+        # OpenCV 中 COLOR_BayerRG2RGB 实际按 BGGR 解码，对 RGGB 输入直接输出 BGR（与 hikrobot.cpp 一致）
+        bgr_demosaic = cv2.cvtColor(bayer, cv2.COLOR_BayerRG2RGB)
         if h_even == h and w_even == w:
             out = bgr_demosaic
         else:
@@ -763,10 +768,10 @@ def composite_single_frame(
     non_led_w = np.ones((h, w, 1), dtype=np.float32) if is_off else np.clip((195.0 - fg_gray) / 55.0, 0.0, 1.0)[..., None]
     fg_bgr = fg_bgr * (1.0 + (wb_eff[None, None, :] - 1.0) * non_led_w)
 
-    # 3. 暗部黑电平抬升 (Black Level Lift)：PlanA3 收紧底板发灰长尾，对齐真实高对比 (127-139)
+    # 3. 暗部黑电平抬升 (Black Level Lift)：plan_a3 取并集扩区间（低黑电平高对比 + 发灰旧板均保留）
     bl_bgr = np.asarray(optical.get("black_level_bgr", [8.0, 8.0, 8.0]), dtype=np.float32)
     if plan_a3:
-        bl_eff = np.clip(bl_bgr * float(rng.uniform(0.30, 0.72)), 0.0, 12.0)
+        bl_eff = np.clip(bl_bgr * float(rng.uniform(0.25, 1.25)), 0.0, 32.0)
     else:
         bl_eff = bl_bgr * float(rng.uniform(0.75, 1.15))
     shadow_w = np.exp(-np.clip(fg_gray, 0.0, 255.0) / 48.0)[..., None]
@@ -775,28 +780,29 @@ def composite_single_frame(
     ys, xs = np.where(mask)
     armor_diag = max(math.hypot(float(xs.max() - xs.min()), float(ys.max() - ys.min())), 16.0)
 
-    # 4. HDR 过曝灯条白芯 + 带真实色相的物理 Additive Bloom (熄灭状态跳过；限定在左右灯条附近避免贴纸反光误触发)
+    # 4. HDR 过曝灯条白芯 + 带真实色相的物理 Additive Bloom (熄灭状态跳过；plan_a3 扩域涵盖紧/松掩码、弱/强光晕、深蓝到电光青蓝)
     bloom = np.zeros((h, w, 3), dtype=np.float32)
     if not is_off:
 
-        # 基于左右灯条线段构建空间掩码；PlanA3 放松硬掩码允许强光晕自然外溢至暗翼
+        # 基于左右灯条线段构建空间掩码；plan_a3 混合紧掩码与放松掩码
         led_spatial_mask = np.ones((h, w), dtype=np.float32)
         if gt_kpts_norm is not None and len(gt_kpts_norm) == 4:
             pts = np.array(gt_kpts_norm, dtype=np.float32) * np.array([w, h], dtype=np.float32)
             led_spatial_mask = np.zeros((h, w), dtype=np.float32)
-            thick_ratio = 0.22 if plan_a3 else 0.16
+            use_wide_mask = plan_a3 and (rng.random() < 0.50)
+            thick_ratio = float(rng.uniform(0.20, 0.28)) if use_wide_mask else (float(rng.uniform(0.14, 0.19)) if plan_a3 else 0.16)
             bar_thick = max(4, int(round(armor_diag * thick_ratio)))
             cv2.line(led_spatial_mask, tuple(pts[0].astype(int)), tuple(pts[1].astype(int)), 1.0, bar_thick)
             cv2.line(led_spatial_mask, tuple(pts[2].astype(int)), tuple(pts[3].astype(int)), 1.0, bar_thick)
-            led_spatial_mask = cv2.GaussianBlur(led_spatial_mask, (0, 0), sigmaX=max(1.5, bar_thick * (0.35 if plan_a3 else 0.25)))
-            if plan_a3:
-                led_spatial_mask = np.clip(led_spatial_mask + 0.15, 0.0, 1.0)
+            led_spatial_mask = cv2.GaussianBlur(led_spatial_mask, (0, 0), sigmaX=max(1.5, bar_thick * (0.35 if use_wide_mask else 0.25)))
+            if use_wide_mask:
+                led_spatial_mask = np.clip(led_spatial_mask + float(rng.uniform(0.0, 0.18)), 0.0, 1.0)
 
         if int(target_color) == 0:
             led_ch = np.maximum(fg_bgr[:, :, 2] - 0.55 * fg_bgr[:, :, 0], fg_gray)
             if plan_a3:
                 tint_bgr = np.array(
-                    [float(rng.uniform(0.02, 0.10)), float(rng.uniform(0.12, 0.28)), 1.0],
+                    [float(rng.uniform(0.02, 0.12)), float(rng.uniform(0.10, 0.30)), 1.0],
                     dtype=np.float32,
                 )
             else:
@@ -804,9 +810,9 @@ def composite_single_frame(
         else:
             led_ch = np.maximum(fg_bgr[:, :, 0] - 0.55 * fg_bgr[:, :, 2], fg_gray)
             if plan_a3:
-                # 向真实电光青蓝偏移并做色相抖动
+                # 连续覆盖原蓝紫到真实电光青蓝
                 tint_bgr = np.array(
-                    [1.0, float(rng.uniform(0.42, 0.72)), float(rng.uniform(0.02, 0.14))],
+                    [1.0, float(rng.uniform(0.22, 0.74)), float(rng.uniform(0.02, 0.16))],
                     dtype=np.float32,
                 )
             else:
@@ -814,33 +820,34 @@ def composite_single_frame(
 
         led_core = np.clip((led_ch - 140.0) / 115.0, 0.0, 1.5) * alpha * led_spatial_mask
         if bloom_boost or plan_a3:
-            # 近距过曝灯条白芯横向展宽（模拟 CMOS 饱和溢出 + 水平甩枪拖影，避免仅增强细线）
-            if rng.random() < (0.75 if plan_a3 else 0.70):
-                kw = max(3, int(round(armor_diag * rng.uniform(0.035, 0.090 if plan_a3 else 0.085))))
+            # 展宽概率与强度按扩域覆盖无展宽到强展宽
+            dilate_p = 0.55 if (plan_a3 and not bloom_boost) else (0.75 if plan_a3 else 0.70)
+            if rng.random() < dilate_p:
+                kw = max(3, int(round(armor_diag * rng.uniform(0.030, 0.092 if plan_a3 else 0.085))))
                 kw = kw if (kw % 2 == 1) else (kw + 1)
                 kw = min(kw, 25)
                 kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kw, max(3, kw // 3 | 1)))
                 led_core = cv2.dilate(led_core, kernel, iterations=1)
                 led_core = cv2.GaussianBlur(led_core, (0, 0), sigmaX=max(1.2, kw * 0.22), sigmaY=max(0.8, kw * 0.08))
-            white_boost = float(rng.uniform(130.0, 240.0) if plan_a3 else rng.uniform(110.0, 210.0))
+            white_boost = float(rng.uniform(45.0, 245.0) if plan_a3 else rng.uniform(110.0, 210.0))
         else:
             white_boost = float(rng.uniform(45.0, 130.0))
         fg_bgr = fg_bgr + (led_core ** 1.25)[..., None] * white_boost
 
         halo_sigma = float(np.clip(armor_diag * rng.uniform(0.040, 0.072), 1.6, 10.5))
         if bloom_boost or plan_a3:
-            halo_sigma = float(np.clip(halo_sigma * rng.uniform(1.25, 1.80 if plan_a3 else 1.75), 3.0, 22.0 if plan_a3 else 20.0))
+            halo_scale = float(rng.uniform(0.85, 1.85)) if (plan_a3 and not bloom_boost) else float(rng.uniform(1.25, 1.80 if plan_a3 else 1.75))
+            halo_sigma = float(np.clip(halo_sigma * halo_scale, 2.0, 22.0 if plan_a3 else 20.0))
         led_intensity = np.clip(led_ch - 130.0, 0.0, 255.0) * alpha * led_spatial_mask
         if bloom_boost or plan_a3:
-            # 同步展宽辉光激励源，使电光青蓝/红光晕显著覆盖暗板边缘
             led_intensity = np.maximum(led_intensity, np.clip(led_core * 210.0, 0.0, 255.0))
         led_colored = led_intensity[..., None] * tint_bgr[None, None, :]
         bloom_tight = cv2.GaussianBlur(led_colored, (0, 0), sigmaX=halo_sigma * 0.55)
         bloom_wide = cv2.GaussianBlur(led_colored, (0, 0), sigmaX=halo_sigma * 1.95)
-        bloom_gain = float(rng.uniform(1.55, 2.55)) if plan_a3 else (float(rng.uniform(1.45, 2.35)) if bloom_boost else float(rng.uniform(0.85, 1.50)))
+        bloom_gain = float(rng.uniform(0.75, 2.60)) if plan_a3 else (float(rng.uniform(1.45, 2.35)) if bloom_boost else float(rng.uniform(0.85, 1.50)))
         bloom = (bloom_tight * 0.92 + bloom_wide * 0.50) * bloom_gain
-        if plan_a3:
-            # CMOS 高光过曝肩部截断，拉高 sat_frac 对齐真实 (0.16-0.26)
+        if plan_a3 and rng.random() < 0.50:
+            # CMOS 高光过曝肩部截断（50% 概率，保留线性截断分支）
             fg_bgr = np.where(fg_bgr > 225.0, 225.0 + (fg_bgr - 225.0) * 1.35, fg_bgr)
 
     # 5. 轻微镜头红/蓝通道色散 (Chromatic Aberration)
@@ -864,10 +871,14 @@ def composite_single_frame(
             fg_bgr = cv2.GaussianBlur(fg_bgr, (0, 0), sigmaX=blur_sigma)
             alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=max(blur_sigma * 0.75, 0.45))
 
-    # 7. 前景注入与真实背景同方差的传感器亮度+色度噪声
-    noise_std = np.asarray(optical["noise_std_bgr"], dtype=np.float32) * float(rng.uniform(0.85, 1.25))
-    luma_noise = rng.normal(0.0, 1.0, size=(h, w, 1)).astype(np.float32) * float(noise_std.mean()) * 0.55
-    chroma_noise = rng.normal(0.0, 1.0, size=(h, w, 3)).astype(np.float32) * noise_std[None, None, :] * 0.75
+    # 7. 前景注入与真实背景同方差的传感器亮度+色度噪声 (plan_a3 温和扩域高增益颗粒，避免 BayerRG8 前过度放大色度噪点造成彩点伪影)
+    noise_mult = float(rng.uniform(0.85, 1.25))
+    if plan_a3 and rng.random() < 0.18:
+        noise_mult *= float(rng.uniform(1.20, 1.85))
+    noise_std = np.asarray(optical["noise_std_bgr"], dtype=np.float32) * noise_mult
+    chroma_scale = 0.45 if plan_a3 else 0.75
+    luma_noise = rng.normal(0.0, 1.0, size=(h, w, 1)).astype(np.float32) * float(noise_std.mean()) * 0.65
+    chroma_noise = rng.normal(0.0, 1.0, size=(h, w, 3)).astype(np.float32) * noise_std[None, None, :] * chroma_scale
     fg_bgr = np.clip(fg_bgr + luma_noise + chroma_noise, 0.0, 255.0)
 
     # 8. Alpha 混合 + Contact Shadow (AO) + 边缘色彩溢出 + Additive Bloom

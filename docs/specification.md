@@ -1,24 +1,26 @@
-# 小装甲板合成训练与评测规范
+# 装甲板合成训练与评测规范
 
-本文件约定本仓库 PureSynth Zero-shot 管线（`tools/synth_3d_backfill.py`、`tools/blender_render_3d_backfill.py`、`tools/pure_synth_v2.py`、`tools/zero_shot_3d_eval.py`）的统一数据、几何、训练与评测标准。修改 `thirdparty/` 以外的相关脚本时，均应遵守本规范。
+本文件约定本仓库 PureSynth Zero-shot 管线（`tools/synth_3d_backfill.py`、`tools/blender_render_3d_backfill.py`、`tools/pure_synth_v2.py`、`tools/zero_shot_3d_eval.py`）的统一硬约束与唯一真源契约。设计取舍与踩坑复盘见 `docs/design.md`，实验记录见 `docs/log.md`。修改 `thirdparty/` 以外的相关脚本时，均应遵守本规范。
 
 ## 1. 范围与类别编码
 
-- **目标范围**：仅覆盖小装甲板（排除大装甲板 `big/large`）并排除 `1` 号装甲板（`B1/R1`）。
-- **XJTLU 2023 过滤区间**：已知含 `1` 号或大装甲板的帧号区间 `2597–2948` 与 `3181–3599`（定义于 `tools/synth_3d_backfill.py` 的 `SKIP_ID_RANGES`）在训练供体筛选、Track B 背景选择和干净验证集构建时均须跳过。
-- **类别兼容性**：`data.yaml` 中保留 `nc_vehicle: 7` 以兼容 `thirdparty/armor-ulm` 模型结构与权重；实际参与合成与有效评估的车辆类别为 `{0: sentry, 2: no2, 3: no3, 4: no4, 5: outpost, 6: base}`。
+- **目标范围**：
+  - **历史基准（`PlanA / PlanA2`）**：仅小装甲板（排除大板与 `1` 号），供体跳过 `SKIP_ID_RANGES`（`2597–2948` 与 `3181–3599`）并过滤 `ar > 3.0`。
+  - **`PlanA3` 扩域口径**：全 7 类均等（`--uniform-7cls`，含 `1` 号英雄）、`red 35% / blue 35% / gray_off 30%`（`--off-prob 0.30`）、双峰大小板（`no1` 固定大板，`sentry/no2/outpost` 固定小板，`no3/no4/base` 在非 `backfill` 轨按 `--big-prob` 小/大混合）。
+- **硬性禁令**：不得用 `W/H <= 3.0` 作为大板过滤条件，不得将特定视频帧号区间硬编码进训练或推理逻辑。
+- **类别兼容性**：`data.yaml` 中保留 `nc_vehicle: 7` 以兼容 `thirdparty/armor-ulm` 模型结构与权重。
 - **颜色编码**：`armor-ulm` 训练管线统一采用 `0 = red`、`1 = blue`、`2 = gray_off`（熄灭状态）；`tools/render_sim_batch.py` 导出的 `labels_at/` 与 `labels_rm/` 沿用 `README.md` 中的 `蓝 0、红 1` 约定，跨脚本混用时须显式转换。
 
 ## 2. 三维关键点与物理尺寸规范
 
-- **唯一真源**：`blender/armor_A_B1_red.blend` 中挂在 `Part` 下的 4 个 `EMPTY` 对象 `Armor.KP.TL`、`Armor.KP.BL`、`Armor.KP.BR`、`Armor.KP.TR`（对应 `ATLabelMaster` / `LabelRoboMaster` 的 557×516 → 135×125 mm 贴纸正面锚点）。
-- **标准物理尺寸**（定义于 `tools/synth_3d_backfill.py`）：
-  - `ARMOR_KP_W = 0.135000 m`
-  - `ARMOR_KP_H = 0.055591 m`
-  - 标准宽高比：`W / H = 2.4284`（与 XJTLU 近正对真实标注中位数 `2.427` 误差 `0.0014`）
+- **唯一真源**：
+  - 小板：`blender/armor_A_B1_red.blend` 中挂在 `Part` 下的 4 个 `EMPTY` 对象 `Armor.KP.{TL,BL,BR,TR}`，物理尺寸 `ARMOR_KP_W = 0.135000 m`、`ARMOR_KP_H = 0.055591 m`（`W/H = 2.4284`）。
+  - 大板：`blender/armor_big.blend` 中同命名 `Armor.KP.*`（前平面 `x=0.0`，法向 `+X`），物理尺寸 `0.230000 × 0.055591 m`（`W/H = 4.1374`）；`link` 后须调用 `bpy.context.view_layer.update()`。
+- **Track A 尺寸一致性**：`backfill_jitter` 严禁将小板供体替换为大板（亦不分配 `no1`）；大板样本仅由 `free_pose` 与 `rmuc_free_pose` 生成。
+- **4 板刚体簇（无外壳）**：副本须先设 `rotation_mode = "QUATERNION"`；启用运动模糊时所有可见 `clones` 须与主板同步写入 `1/2/3` 帧线性关键帧；附板标注须在遮挡物就位后经可见对象 `obj.ray_cast` 5 点校验（中心可见且 `>= 4/5` 未遮挡，4 角点均在 `[-0.02, 1.02]`）。`backfill_jitter` 多槽位帧禁用 4 板簇；`free_pose`/`rmuc` 多目标帧须做附板投影框防碰撞检查，且合成端对跨 pass 掩膜覆盖 `>20%` 的帧直接丢弃。
 - **PnP 局部坐标系**（OpenCV Armor Frame）：原点位于 4 个锚点几何中心，`+X` 向右、`+Y` 向下、`+Z` 指向装甲板背面；4 点顺序为 `[-hw, -hh, 0]`、`[-hw, +hh, 0]`、`[+hw, +hh, 0]`、`[+hw, -hh, 0]`。
 - **禁止回退项**：不得再使用外灯罩网格边界 `get_diffuser_3d_corners` 或硬编码尺寸 `0.1258 × 0.0596 m`（该口径会引入每角点 `5.68–5.72 mm` 的三维偏差）。
-- **对齐验收阈值**：使用理论投影点经 Blender 渲染回投时，4 角点均值重投影偏差须 `< 0.05 px`（当前实测 `0.0004 px`）；真实标注经 PnP 求解回投时应记录均值误差以供审计。
+- **对齐验收阈值**：使用理论投影点经 Blender 渲染回投时，4 角点均值重投影偏差须 `< 0.05 px`（小板实测 `0.01 px`）；`backfill_jitter` 严禁出现大板重投影错位。
 
 ## 3. 二维角点顺序与规范化规范
 

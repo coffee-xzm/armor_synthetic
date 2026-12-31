@@ -1,7 +1,7 @@
 {
   "model": {
-    "name": "PlanA3e_8000_MuSGD_best",
-    "xml": "models/PlanA3e_8000/PlanA3e_8000.xml",
+    "name": "PlanA3f_8000_MuSGD_best",
+    "xml": "models/PlanA3f_8000/PlanA3f_8000.xml",
     "infer_mode": "sync",
     "device": "CPU",
     "input_size": 640,

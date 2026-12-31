@@ -1,0 +1,30 @@
+# @package _global_
+# PlanA3f_Obj_8000 training config (remote RTX 4090 xdopuzfw-btts819b).
+# Orthogonal decoupling: explicit obj=1 (BCE) + veh=7 (pos-only CE) + color=3 (pos-only CE: R/B/G, no purple).
+# Exact same dataset & hyperparameters as PlanA3f_8000 and PlanA3f_Decoupled_8000 for clean A/B comparison.
+train:
+  exp_root: tmp/zs_3d_eval_plan_a3f_8000
+  ds_name: ds_plan_a3f_8000
+  run_name: PlanA3f_Obj_8000_MuSGD
+  model_cfg: thirdparty/armor-ulm/ultralytics-ulm/cfg/models/26/yolo26n-armor-dual-pose.yaml
+  epochs: 80
+  imgsz: 640
+  batch: 32
+  workers: 8
+  cache: ram
+  device: 0
+  seed: 42
+  optimizer: MuSGD
+  lr0: 0.01
+  lrf: 0.01
+  cos_lr: true
+  close_mosaic: 10
+  fliplr: 0.0
+  flipud: 0.0
+  amp: true
+  val: true
+  hsv_h: 0.015
+  hsv_s: 0.70
+  hsv_v: 0.40
+  save_summary: tmp/zs_3d_eval_plan_a3f_8000/train_obj_summary.json
+  notify: true

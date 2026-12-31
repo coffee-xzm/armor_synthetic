@@ -674,6 +674,44 @@ def apply_hikrobot_pipeline(
     return out, out_kpts
 
 
+def apply_dark_high_gain_dr(
+    img_bgr: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """全域暗场 / 高增益 / 白芯过曝域随机化：
+    - 对数均匀采样环境曝光倍率 [0.05, 1.15]（覆盖全黑暗室到明亮场馆）
+    - 保护高亮 LED 灯条不随暗场一同熄灭，模拟低曝光下“背景极暗 + 灯条亮白芯过曝”
+    - 按 1/sqrt(exp_scale) 平滑叠加传感器亮度与轻微色度噪点（匹配实机高增益）
+    """
+    f = img_bgr.astype(np.float32)
+    log_s = float(rng.uniform(math.log(0.05), math.log(1.15)))
+    exp_scale = float(math.exp(log_s))
+
+    # 高光 LED 保护权重：暗场时背景压暗，但灯条/过曝芯保留发光动态范围
+    lum = np.max(f, axis=2)
+    chroma = lum - np.min(f, axis=2)
+    led_w = np.clip(((lum - 145.0) / 80.0) * np.clip(chroma / 35.0 + (lum - 210.0) / 45.0, 0.0, 1.0), 0.0, 1.0)
+    eff_scale = exp_scale + (1.0 - exp_scale) * (led_w * 0.90)
+    out = f * eff_scale[..., None]
+
+    # 高增益白芯轻微肩部放大，模拟暗场高增益下灯条发白削顶
+    if exp_scale < 0.45 and rng.random() < 0.70:
+        gain_boost = float(rng.uniform(1.05, 1.55))
+        out = np.where(led_w[..., None] > 0.25, out * gain_boost, out)
+
+    # 黑电平微扰 + 随暗场/高增益增强的传感器噪点
+    if exp_scale < 0.65:
+        bl = float(rng.uniform(0.0, 6.0))
+        out = out + bl
+        inv_s = min(1.0 / math.sqrt(max(exp_scale, 0.05)), 4.5)
+        luma_std = float(rng.uniform(0.6, 2.6)) * inv_s
+        luma_noise = rng.normal(0.0, luma_std, size=(out.shape[0], out.shape[1], 1)).astype(np.float32)
+        chroma_noise = rng.normal(0.0, luma_std * 0.35, size=out.shape).astype(np.float32)
+        out = out + luma_noise + chroma_noise
+
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
 def composite_single_frame(
     bg_bgr: np.ndarray,
     fg_rgba: np.ndarray,

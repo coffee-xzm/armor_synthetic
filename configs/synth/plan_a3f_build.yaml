@@ -1,0 +1,99 @@
+# @package _global_
+# PlanA3f_8000 Hydra dataset builder (pure sim-to-real transfer — ZERO real-scene FP mining!).
+# Key single-layer fixes driven by PlanA3e diagnostics & cls_loss attribution:
+#   1. Break gray_off brightness shortcut: widen neutral zero-mean R-B bar sheen
+#      up to ~225 (off_bar_sheen_range=[0.05, 1.35], off_bar_sheen_tail_range=[0.50, 2.40], prob=0.65).
+#   2. Revert PlanA3e's aggressive lit LED tweaks (core_tint_boost_range=0, lit_bar_chroma_clean_range=0)
+#      to restore natural lit white-core bloom, big-plate recall, and val/cls_loss.
+#   3. Keep unbiased Layer 2/3 separation (wb_soft_scale=0, off_neutralize_prob=1.0,
+#      symmetric off_sym_tint, max_z_col_gray_rel=5.5).
+#   4. Add pure procedural structured hard negatives (neg_proc_n=400: logos, non-armor letters,
+#      arrows, single bars, non-parallel double bars, screw dots, clocks, frames, stripes, ramp edges)
+#      processed through the EXACT same Layer 3 camera ISP.
+defaults:
+  - /visibility/first_principles@visibility
+  - _self_
+
+visibility:
+  color:
+    max_z_col_gray_rel: 5.5
+
+build:
+  src_exp_root: tmp/zs_3d_eval_plan_a3b_8000
+  src_val_dir: tmp/zs_3d_eval_plan_a3b_8000/ds_plan_a3b_8000
+  out_root: tmp/zs_3d_eval_plan_a3f_8000
+  ds_name: ds_plan_a3f_8000
+  img_prefix: a3f_
+  seed: 2026
+  max_frames: 0              # 0 = build all 8,000 positive frames
+  preview_only: false
+  preview_limit: 120
+  cross_pass_occ_max: 0.20
+  neg_rmuc_dir: tmp/rmuc_neg_pool/images_train
+  neg_rmuc_n: 800
+  neg_coco_dir: tmp/neg_ext_coco/images_train
+  neg_coco_n: 800
+  neg_proc_n: 400            # pure procedural structured hard negatives (Layer 3 ISP applied)
+  workers: 8
+
+fusion:
+  nominal_prob: 0.40
+  midtone_target_lo: 58.0
+  midtone_target_hi: 215.0
+  midtone_scale_lo: 0.85
+  midtone_scale_hi: 1.95
+  # Camera AWB lives strictly in Layer 3 (symmetric foreground + background)
+  wb_soft_scale_lit: 0.0
+  wb_soft_scale_off: 0.0
+  # gray_off: zero-mean symmetric color + wide low-to-bright neutral specular bar sheen
+  off_neutralize_prob: 1.0
+  off_desat_nom: [0.92, 1.00]
+  off_desat_tail: [0.80, 1.00]
+  off_sym_tint_nom: 0.08
+  off_sym_tint_tail: 0.16
+  off_bar_sheen_prob: 0.65
+  off_bar_sheen_range: [0.05, 1.35]
+  off_bar_sheen_tail_range: [0.50, 2.40]
+  # Lit LEDs: revert PlanA3e aggressive chroma tweaks back to natural PlanA3c HDR bloom
+  bloom_white_nom: [45.0, 145.0]
+  bloom_white_tail: [90.0, 235.0]
+  core_tint_boost_range: [0.0, 0.0]
+  lit_bar_chroma_clean_range: [0.0, 0.0]
+  bloom_gain_nom: [0.75, 1.45]
+  bloom_gain_tail: [1.10, 2.35]
+  bloom_dilate_prob: 0.50
+  ca_max_px: 0.85
+  psf_sharp_prob: 0.55
+  psf_mild_prob: 0.30
+  psf_sharp_range: [0.15, 0.50]
+  psf_mild_range: [0.50, 0.85]
+  psf_mod_range: [0.85, 1.20]
+  ao_strength_range: [0.10, 0.26]
+  edge_spill_alpha: 0.30
+
+camera_isp:
+  nominal_prob: 0.40
+  dist_prob: 0.45
+  k1_range: [-0.18, 0.08]
+  k2_range: [-0.04, 0.04]
+  defocus_prob: 0.20
+  defocus_sigma_range: [0.25, 0.65]
+  nom_exp_range: [0.65, 1.15]
+  tail_exp_min: 0.12
+  tail_exp_max: 1.25
+  led_protect_gain: 0.90
+  led_shoulder_prob: 0.45
+  led_shoulder_range: [1.05, 1.28]
+  nom_awb_jitter: 0.05
+  tail_awb_jitter: 0.12
+  nom_black_level: [0.0, 6.0]
+  tail_black_level: [0.0, 14.0]
+  nom_read_noise: [0.3, 1.2]
+  tail_read_noise: [0.6, 2.2]
+  shot_noise_k: 0.18
+  chroma_noise_ratio: 0.25
+  jpeg_q_range: [78, 96]
+
+viz:
+  cell_px: 176
+  n_cols: 3

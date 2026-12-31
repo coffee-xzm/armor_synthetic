@@ -1,0 +1,76 @@
+# @package _global_
+# Full PlanA3c_8000 Hydra dataset builder (apples-to-apples ablation vs PlanA3b_8000).
+# Reuses clean Cycles renders (render_rgba + erased_bg) from PlanA3b_8000, replaces
+# double-ISP with Layer 2 foreground-only fusion + Layer 3 single-pass symmetric ISP,
+# and applies post-pipeline v2 visibility gating (no hard yaw/cos_los cutoff!).
+defaults:
+  - /visibility/first_principles@visibility
+  - _self_
+
+build:
+  src_exp_root: tmp/zs_3d_eval_plan_a3b_8000
+  src_val_dir: tmp/zs_3d_eval_plan_a3b_8000/ds_plan_a3b_8000
+  out_root: tmp/zs_3d_eval_plan_a3c_8000
+  ds_name: ds_plan_a3c_8000
+  img_prefix: a3c_
+  seed: 2026
+  max_frames: 0              # 0 = build all 8,000 positive frames
+  preview_only: false        # true = render preview sheets only (no full dataset write)
+  preview_limit: 120         # number of frames sampled for oblique/general previews
+  cross_pass_occ_max: 0.20   # drop frame if later pass alpha covers >20% of earlier target
+  neg_rmuc_dir: tmp/rmuc_neg_pool/images_train
+  neg_rmuc_n: 800
+  neg_coco_dir: tmp/neg_ext_coco/images_train
+  neg_coco_n: 800
+  workers: 8
+
+fusion:
+  # Layer 2: foreground-only optical integration (NO camera-level WB, black-level, or sensor noise!)
+  nominal_prob: 0.40          # 4/6 nominal vs wide-tail split
+  midtone_target_lo: 58.0
+  midtone_target_hi: 215.0
+  midtone_scale_lo: 0.85
+  midtone_scale_hi: 1.95
+  bloom_white_nom: [45.0, 145.0]
+  bloom_white_tail: [90.0, 235.0]
+  bloom_gain_nom: [0.75, 1.45]
+  bloom_gain_tail: [1.10, 2.35]
+  bloom_dilate_prob: 0.50
+  ca_max_px: 0.85
+  psf_sharp_prob: 0.55
+  psf_mild_prob: 0.30
+  psf_sharp_range: [0.15, 0.50]
+  psf_mild_range: [0.50, 0.85]
+  psf_mod_range: [0.85, 1.20]
+  ao_strength_range: [0.10, 0.26]
+  edge_spill_alpha: 0.30
+
+camera_isp:
+  # Layer 3: unified single-pass physical global-shutter camera ISP (100% symmetric for pos & neg!)
+  # Order: radial distortion -> single optional defocus -> exposure/shoulder -> single AWB ->
+  #        single black-level + shot/read noise -> BayerRG8 demosaic -> JPEG
+  nominal_prob: 0.40
+  dist_prob: 0.45
+  k1_range: [-0.18, 0.08]
+  k2_range: [-0.04, 0.04]
+  defocus_prob: 0.20
+  defocus_sigma_range: [0.25, 0.65]
+  nom_exp_range: [0.65, 1.15]
+  tail_exp_min: 0.12
+  tail_exp_max: 1.25
+  led_protect_gain: 0.90
+  led_shoulder_prob: 0.45
+  led_shoulder_range: [1.05, 1.28]
+  nom_awb_jitter: 0.05
+  tail_awb_jitter: 0.12
+  nom_black_level: [0.0, 6.0]
+  tail_black_level: [0.0, 14.0]
+  nom_read_noise: [0.3, 1.2]
+  tail_read_noise: [0.6, 2.2]
+  shot_noise_k: 0.18
+  chroma_noise_ratio: 0.25
+  jpeg_q_range: [78, 96]
+
+viz:
+  cell_px: 176
+  n_cols: 3

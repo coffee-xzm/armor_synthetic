@@ -1,0 +1,24 @@
+{
+  "model": {
+    "name": "PlanA3e_8000_MuSGD_best",
+    "xml": "models/PlanA3e_8000/PlanA3e_8000.xml",
+    "infer_mode": "sync",
+    "device": "CPU",
+    "input_size": 640,
+    "score_threshold": 0.5,
+    "nms_threshold": 0.5,
+    "iomin_threshold": 0.6,
+    "my_color": 2
+  },
+  "camera": {
+    "camera_name": "hikrobot",
+    "exposure_ms": 2.5,
+    "gain": 16.9,
+    "vid_pid": "2bdf:0001",
+    "frame_rate": 150.0
+  },
+  "record": {
+    "output_dir": "outputs",
+    "save_raw": false
+  }
+}

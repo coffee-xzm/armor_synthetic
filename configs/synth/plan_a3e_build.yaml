@@ -1,0 +1,97 @@
+# @package _global_
+# PlanA3e_8000 Hydra dataset builder (wide-domain, zero-mean symmetric color, label-matched gate).
+# Fixes PlanA3c's systematic blue-purple bias & un-gated gray_off WITHOUT narrowing the domain
+# like PlanA3d did:
+#   1. Keeps full lit white-core overexposure tail (NO lit_bar_chroma_clean, randomized core_tint_boost_range [0.0, 0.55],
+#      wide bloom_white covering both overexposed white cores and vivid colored LEDs).
+#   2. Removes Layer 2 foreground-only wb_soft blue skew (camera AWB lives strictly in Layer 3,
+#      applied consistently to BOTH foreground & background so the model learns relative color).
+#   3. Neutralizes baked Layer 1 Cycles ambient_rgb blue cast on gray_off, then adds ZERO-MEAN
+#      symmetric R/B reflection jitter + neutral acrylic sheen so unlit plates stay wide yet unbiased.
+#   4. Enables symmetric gray_off relative-chroma visibility gating (drops gray_off samples whose
+#      bars strongly diverge from their local background into red/blue).
+defaults:
+  - /visibility/first_principles@visibility
+  - _self_
+
+visibility:
+  color:
+    max_z_col_gray_rel: 5.5
+
+build:
+  src_exp_root: tmp/zs_3d_eval_plan_a3b_8000
+  src_val_dir: tmp/zs_3d_eval_plan_a3b_8000/ds_plan_a3b_8000
+  out_root: tmp/zs_3d_eval_plan_a3e_8000
+  ds_name: ds_plan_a3e_8000
+  img_prefix: a3e_
+  seed: 2026
+  max_frames: 0              # 0 = build all 8,000 positive frames
+  preview_only: false
+  preview_limit: 120
+  cross_pass_occ_max: 0.20
+  neg_rmuc_dir: tmp/rmuc_neg_pool/images_train
+  neg_rmuc_n: 800
+  neg_coco_dir: tmp/neg_ext_coco/images_train
+  neg_coco_n: 800
+  workers: 8
+
+fusion:
+  nominal_prob: 0.40
+  midtone_target_lo: 58.0
+  midtone_target_hi: 215.0
+  midtone_scale_lo: 0.85
+  midtone_scale_hi: 1.95
+  # --- Remove foreground-only blue-biased wb_soft (Layer 3 handles symmetric scene AWB) ---
+  wb_soft_scale_lit: 0.0
+  wb_soft_scale_off: 0.0
+  # --- gray_off: remove ONE-SIDED baked Cycles blue bias, restore ZERO-MEAN symmetric variance ---
+  off_neutralize_prob: 1.0
+  off_desat_nom: [0.92, 1.00]
+  off_desat_tail: [0.80, 1.00]
+  off_sym_tint_nom: 0.08
+  off_sym_tint_tail: 0.16
+  off_bar_sheen_prob: 0.50
+  off_bar_sheen_range: [0.10, 0.85]
+  # --- Lit LEDs: wide domain covering BOTH overexposed white cores AND vivid colored cores ---
+  bloom_white_nom: [30.0, 145.0]
+  bloom_white_tail: [70.0, 235.0]
+  core_tint_boost_range: [0.0, 0.85]
+  lit_bar_chroma_clean_range: [0.0, 0.55]
+  bloom_gain_nom: [0.75, 1.50]
+  bloom_gain_tail: [1.10, 2.40]
+  bloom_dilate_prob: 0.50
+  ca_max_px: 0.85
+  psf_sharp_prob: 0.55
+  psf_mild_prob: 0.30
+  psf_sharp_range: [0.15, 0.50]
+  psf_mild_range: [0.50, 0.85]
+  psf_mod_range: [0.85, 1.20]
+  ao_strength_range: [0.10, 0.26]
+  edge_spill_alpha: 0.30
+
+camera_isp:
+  nominal_prob: 0.40
+  dist_prob: 0.45
+  k1_range: [-0.18, 0.08]
+  k2_range: [-0.04, 0.04]
+  defocus_prob: 0.20
+  defocus_sigma_range: [0.25, 0.65]
+  nom_exp_range: [0.65, 1.15]
+  tail_exp_min: 0.12
+  tail_exp_max: 1.25
+  led_protect_gain: 0.90
+  led_shoulder_prob: 0.45
+  led_shoulder_range: [1.05, 1.28]
+  nom_awb_jitter: 0.05
+  tail_awb_jitter: 0.12
+  nom_black_level: [0.0, 6.0]
+  tail_black_level: [0.0, 14.0]
+  nom_read_noise: [0.3, 1.2]
+  tail_read_noise: [0.6, 2.2]
+  shot_noise_k: 0.18
+  chroma_noise_ratio: 0.25
+  jpeg_q_range: [78, 96]
+
+viz:
+  cell_px: 176
+  n_cols: 3

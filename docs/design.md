@@ -134,3 +134,32 @@
 5. `check_armor_pattern_visible` 对 `gray_off (c=2)` 放宽 `min_contrast`（`16.0 → 8.0`），并输出按颜色分桶丢弃统计；
 6. 解耦训练 `--no-ar-filter` 与验证 `--val-max-ar`（保持 `val_kept=760` 可比基准）；
 7. `apply_hikrobot_pipeline` 畸变逆映射改用 6 次不动点迭代（角落误差 `2.43 px → 0.0004 px`，2 次迭代实测仍残余 `1.10 px`）。
+
+---
+
+## ADR-09：三层 Hydra 解耦管线（`PlanA3c`）、无硬 `yaw` 视线判据与终图后 v2 门控
+
+- **背景与审计证据（2026-12-30 `PlanA3b_8000` 复盘）**：
+  - `PlanA3b_8000_MuSGD` 相比 `PlanA3_8000_MuSGD` 显著退化：`763 Box mAP50` `0.6722 → 0.5740`，`B3/R3@0.25 F1` `0.6632 → 0.6120`，`colAcc` **`0.9843 → 0.8286`**（`val/color_loss` 卡在 `0.206@74` vs `0.055`）。
+  - 根因排查确认 4 处结构性冲突：
+    1. **重复注入退化（双 ISP）**：`pure_synth_v2.py` / `synth_3d_backfill.py` 在前景融合层与相机 ISP 层重复叠加白平衡抖动（`wb_bgr` + `[0.92,1.08]` + `±16%`）、黑电平抬升（`0–32` + `0–6`）、噪声与模糊，导致 `render_rgba` 贴纸被双重压暗/偏色；
+    2. **可见性门控时序错误**：旧门控 `check_armor_pattern_visible` 跑在 `apply_dark_high_gain_dr()` 压暗之前，且用僵硬平均模板 `m_obs < 0`（会误杀 `fp_146_r2` `NCC=+0.947`、`fp_241` `NCC=+0.924` 与弹丸遮挡板 `bf_830`）与绝对 `R−B` 阈值（会误杀强蓝底光红板 `fp_1902`）；
+    3. **正负样本 ISP 不对称**：负样本（`rmuc` / `coco`）未经过 `apply_hikrobot_pipeline`（无畸变、无 AWB、无黑电平、无 `BayerRG8` 去马赛克），仅 50% 经过暗场高增益；
+    4. **硬编码欧拉角 `yaw` 上限失真**：实测 `render_meta.json`（`n=8,000`）中 `|yaw_atan2 - arccos(cos_los)|` 最大相差 **`70.33°`**（例：`fp_599_r2` `yaw=0.5°` 但真实入射角 `70.8°`）；近距大斜角 `bf_1887`（`z=0.50 m, cos_los=0.123, 入射角 82.9°`）在 640 下仍有 `d_perp=22.5 px, eh=65.1 px`，而远距 `bf_4752`（`z=4.39 m, cos_los=0.147`）仅 `d_perp=2.9 px, eh=7.9 px`。硬 `yaw <= 62°`、`R[2,2] > 0.34`、`cos_view >= 0.40`、`ear >= 0.70` 会错杀近距/大板斜视有效样本。
+- **决策**：
+  1. **三层 Hydra 配置解耦**（不动旧脚本 `tools/pure_synth_v2.py`、`tools/synth_3d_backfill.py`、`tools/blender_render_3d_backfill.py`）：
+     - **Layer 1 (`priors`)**：3D 渲染先验与采样。本轮 `PlanA3c_8000` 复用 `PlanA3b_8000` 已有的 `8,000` 帧干净 Cycles 渲染（`render_rgba` + `erased_bg`、`13,547` 主板 + `1,413` 附板、`cos_los` 已覆盖至 `0.085`）做严格同源消融；后续若重新跑 Blender 渲染，自由位姿在**前向半球**（`cos_los > 0`）连续采样，移除硬 `yaw` / `R[2,2]` / `cos_view >= 0.40` / `ear >= 0.70` 截断。
+     - **Layer 2 (`fusion`)**：纯前景光学融合（中调对齐、柔和环境色 tint、HDR 白芯 + 彩色 bloom、轻微色散、单次 PSF 模糊、AO 接触阴影、边缘溢色），**禁止在此层做相机级 WB、黑电平或传感器噪声**。
+     - **Layer 3 (`camera_isp`)**：统一单次物理顺序全局快门 ISP，**100% 正负样本完全对称**：`径向畸变 (k1, k2, 6次不动点逆映射) → 可选单次散焦 → 曝光缩放 (4/6 常规/扩域切分) + 轻 LED 肩部 → 单次连续 AWB → 单次黑电平 + 散粒/读出噪声 → BayerRG8 去马赛克 → JPEG 往返`。
+  2. **终图后第一性原理可见性门控 v2**（[visibility_gate.py](file:///home/coffee/armor_learning/tools/visibility_gate.py) + [first_principles.yaml](file:///home/coffee/armor_learning/configs/visibility/first_principles.yaml)）：在**最终解码 JPEG 的 `imgsz=640` 张量分辨率**上校验：
+     - **几何前门（无硬 `yaw` / `cos_los` 上限）**：
+       - 真实正面视线：`cos_los = n_cam · (-t_cam / ‖t_cam‖) > 0.0`（仅剔除物理背面）；
+       - 正面绕向一致：OpenCV y 向下坐标系 CCW `[lt, lb, rb, rt]` 满足 `signed_area < -1e-3`（已验证 `7,176/7,176` 终图标签 `0` 例违反）；
+       - 瑞利采样下限：`d_perp_640 = |signed_area_640| / eh_640 ≥ 3.0 px`、`eh_640 ≥ 4.0 px`（大板/近板自动允许更斜视角，远板/小板自动收紧），并叠加 3D 渲染阶段 5 点 `obj.ray_cast` 自遮挡与合成端 `cross_pass_occ > 20%` 检查。
+     - **数字信号保持度（替代 `m_obs` 平均模板）**：将装甲板自身干净 `render_rgba` 按畸变后最终角点单应性对齐，做 3 步 MAD-IRLS 鲁棒仿射拟合 `y ≈ a·x + b`（自动剔除弹丸/局部眩光离群点），要求 `inlier_frac ≥ 0.45`、`ncc_inlier ≥ 0.35`、`fisher_z ≥ 3.0`、`snr_inlier ≥ 0.55`。
+     - **背景相对色差 SNR（灭灯灰板豁免）**：在收窄的灯条采样带（`bar_band_ratio=0.08`, `top 15%`）上取 `z_col_eff = max(z_col_abs, z_col_rel) ≥ 2.5`，其中参考色偏取自板外圈非灯条未饱和像素（避免灯条自身 bloom 污染）。
+- **验证基线（2026-12-30 `400` 组同源原型）**：
+  - `PlanA3b`（旧双 ISP）通过 v2 门控 **`323/400 (80.75%)`**（数字失败 `63`、中位 `ncc=0.908`、`snr=2.557`）；
+  - `PlanA3c`（三层单次 ISP）通过 v2 门控 **`384/400 (96.0%)`**（数字失败 **`4`**、中位 `ncc=0.975`、`snr=5.160` 翻倍）；
+  - 全量 `PlanA3b_8000`（`7,176` 张）v2 门控救回 `bf_830 / fp_146_r2 / fp_241 / fp_1902 / fp_1084`，仍精准拦下纯雪花/眩光 `bf_2178 / bf_5454 / bf_6508 / bf_5722 / rmuc_00763 / fp_2307`。
+- **代码位置**：`configs/visibility/first_principles.yaml`、`configs/synth/plan_a3c.yaml`、`configs/synth/plan_a3c_build.yaml`、`tools/visibility_gate.py`、`tools/eval_visibility_criteria.py`、`tools/proto_plan_a3c.py`、`tools/build_plan_a3c.py`。

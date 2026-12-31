@@ -192,8 +192,12 @@ def sample_free_pose_armors(
                 else:
                     ay = rng.uniform(48.0, 60.0)
             yaw = ay * rng.choice([-1.0, 1.0])
-            pitch = rng.uniform(-16.0, 24.0)
-            roll = rng.uniform(-12.0, 12.0) if rng.random() < 0.80 else rng.uniform(-28.0, 28.0)
+            pitch = rng.uniform(-22.0, 28.0) if float(getattr(args, "roll_max", 28.0)) > 28.0 else rng.uniform(-16.0, 24.0)
+            roll_max = float(getattr(args, "roll_max", 28.0))
+            if roll_max > 28.0:
+                roll = rng.uniform(-roll_max, roll_max)
+            else:
+                roll = rng.uniform(-12.0, 12.0) if rng.random() < 0.80 else rng.uniform(-28.0, 28.0)
 
             u_z = rng.random()
             if boost:
@@ -485,13 +489,14 @@ def prepare(args):
                 continue
             optical = s3d.estimate_optical_seeds(im, k_px, stats)
 
-            # 受控 3D 位姿微扰: Δyaw ±12°, Δpitch ±8°, Δroll ±10°, z * [0.88, 1.12]
+            # 受控 3D 位姿微扰: 默认 Δyaw ±12°, Δpitch ±8°, Δroll ±10°；--roll-max > 28 时放宽 Δroll 至 ±25°
+            bf_roll_lim = 25.0 if float(getattr(args, "roll_max", 28.0)) > 28.0 else 10.0
             R0 = np.array(pnp["R"], dtype=np.float64)
             t0 = np.array(pnp["t"], dtype=np.float64)
             dR = euler_to_rot_cv(
                 rng.uniform(-12.0, 12.0),
                 rng.uniform(-8.0, 8.0),
-                rng.uniform(-10.0, 10.0),
+                rng.uniform(-bf_roll_lim, bf_roll_lim),
             )
             R_new = R0 @ dR
             z_scale = rng.uniform(0.88, 1.12)
@@ -928,7 +933,8 @@ def composite(args):
 
         if getattr(args, "hikrobot_cam", False) and (rng.random() < float(getattr(args, "hikrobot_prob", 1.0))):
             k_list = [o[3].tolist() for o in ulm_objs]
-            comp, k_list_new = s3d.apply_hikrobot_pipeline(comp, k_list, rng)
+            awb_j = float(rng.uniform(0.04, 0.16)) if bool(getattr(args, "full_dr", False)) else 0.06
+            comp, k_list_new = s3d.apply_hikrobot_pipeline(comp, k_list, rng, awb_jitter=awb_j)
             new_ulm_objs = []
             for (tcol, tveh, _, _), nk in zip(ulm_objs, k_list_new):
                 ka = np.clip(np.array(nk, dtype=np.float64), 0.0, 1.0)
@@ -944,6 +950,7 @@ def composite(args):
 
         # [PlanA3] 合成后图案可见性检查：主装甲不可辨认则整帧跳过，相邻附板不可辨认则移除该标签
         # 对灭灯灰板 (target_color == 2) 放宽对比度阈值 (16.0 -> 8.0)，避免系统性误杀有效灰板样本
+        # 注：若启用 --full-dr，须在暗场压暗前执行可见性检查，避免合法的暗场亮灯样本被 low_contrast 误杀
         if bool(getattr(args, "plan_a3", False)):
             drop_frame = False
             drop_col = "0"
@@ -973,6 +980,9 @@ def composite(args):
                 dropped_frames_vis_by_reason[drop_reason] = dropped_frames_vis_by_reason.get(drop_reason, 0) + 1
                 continue
             ulm_objs = kept_objs
+
+        if bool(getattr(args, "full_dr", False)):
+            comp = s3d.apply_dark_high_gain_dr(comp, rng)
 
         if args.degrade_v3b:
             jpeg_q = int(rng.integers(78, 96))
@@ -1082,6 +1092,8 @@ def composite(args):
             im_n = cv2.imread(str(np_path))
             if im_n is None:
                 continue
+            if bool(getattr(args, "full_dr", False)) and rng.random() < 0.50:
+                im_n = s3d.apply_dark_high_gain_dr(im_n, rng)
             q_n = int(rng.integers(78, 96))
             neg_stem = f"neg_{src_tag}_{neg_written:05d}_{np_path.stem}"
             neg_out = synth_dir / f"{neg_stem}.jpg"
@@ -1424,6 +1436,7 @@ def main():
     p_prep.add_argument("--max-pitch", type=float, default=32.0, help="过滤异常 PnP 俯仰角 |pitch| 上限 (度)")
     p_prep.add_argument("--allow-repeat", action="store_true", help="干净唯一帧不足时允许新随机化二次采样补足数量")
     p_prep.add_argument("--off-prob", type=float, default=0.10)
+    p_prep.add_argument("--roll-max", type=float, default=28.0, help="free_pose/rmuc 最大 |roll| 角度 (度); >28 时全域均匀采样 [-roll_max, roll_max]")
     p_prep.add_argument("--no3-prob", type=float, default=0.40, help="3 号步兵采样占比 (默认 0.40；Plan A 建议 0.28)")
     p_prep.add_argument("--uniform-7cls", action="store_true", help="对全 7 类 {0,1,2,3,4,5,6} (含 1 号英雄) 等概率均匀采样")
     p_prep.add_argument("--boost-hard", action="store_true", help="加密 >45° 大侧角、>110px 近距过曝大板、<35px 小目标及 no2/outpost")
@@ -1437,6 +1450,7 @@ def main():
     p_comp.add_argument("--degrade-v3", action="store_true")
     p_comp.add_argument("--degrade-v3b", action="store_true")
     p_comp.add_argument("--plan-a3", action="store_true", help="启用 PlanA3 光学/对比度/电光青蓝灯条/放松光晕掩码")
+    p_comp.add_argument("--full-dr", action="store_true", help="启用全域暗场/高增益/过曝白芯与更宽 AWB 域随机化")
     p_comp.add_argument("--hikrobot-cam", action="store_true", help="启用 HikRobot 全局快门 BayerRG8 + 径向畸变(同步映射KP) + 连续AWB")
     p_comp.add_argument("--hikrobot-prob", type=float, default=1.0, help="应用 HikRobot ISP 管线的概率 (默认 1.0；PlanA3 扩域建议 0.55)")
     p_comp.add_argument("--clean-val", action="store_true", help="验证集剔除 1 号与大装甲板目标")

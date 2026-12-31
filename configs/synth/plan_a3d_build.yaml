@@ -1,0 +1,87 @@
+# @package _global_
+# PlanA3d_8000 Hydra dataset builder (color-debiased apples-to-apples ablation vs PlanA3c_8000).
+# Fixes the three verified PlanA3c color failure modes without re-rendering Blender Cycles:
+#   1. Neutralizes baked Layer 1 ambient_rgb blue/purple tint on gray_off plates
+#      (and disables Layer 2 wb_soft double-tinting on is_off).
+#   2. Adds neutral white/gray acrylic sheen diversity on unlit gray_off lightbars
+#      so bright neutral bars are NOT confused with bloom-white blue LEDs.
+#   3. Preserves lit red/blue LED saturation (reduced pure-white core washout,
+#      colored core tint, mild opposite-channel cleanup, reduced lit wb_soft).
+defaults:
+  - /visibility/first_principles@visibility
+  - _self_
+
+build:
+  src_exp_root: tmp/zs_3d_eval_plan_a3b_8000
+  src_val_dir: tmp/zs_3d_eval_plan_a3b_8000/ds_plan_a3b_8000
+  out_root: tmp/zs_3d_eval_plan_a3d_8000
+  ds_name: ds_plan_a3d_8000
+  img_prefix: a3d_
+  seed: 2026
+  max_frames: 0              # 0 = build all 8,000 positive frames
+  preview_only: false
+  preview_limit: 120
+  cross_pass_occ_max: 0.20
+  neg_rmuc_dir: tmp/rmuc_neg_pool/images_train
+  neg_rmuc_n: 800
+  neg_coco_dir: tmp/neg_ext_coco/images_train
+  neg_coco_n: 800
+  workers: 8
+
+fusion:
+  nominal_prob: 0.40
+  midtone_target_lo: 58.0
+  midtone_target_hi: 215.0
+  midtone_scale_lo: 0.85
+  midtone_scale_hi: 1.95
+  # --- PlanA3d color debiasing ---
+  wb_soft_scale_lit: 0.15       # reduced from 0.55 so blue arena cast doesn't tint red plates blue
+  wb_soft_scale_off: 0.0        # NEVER multiply gray_off by blue-skewed scene wb_bgr
+  off_neutralize_prob: 1.0      # remove baked Cycles ambient_rgb tint on gray_off foreground
+  off_desat_nom: [0.88, 1.00]   # nominal: truly neutral gray/white unlit plate
+  off_desat_tail: [0.70, 0.96]  # tail: allow mild natural ambient reflection variation
+  off_bar_sheen_prob: 0.55      # realistic neutral acrylic reflection on unlit lightbars
+  off_bar_sheen_range: [0.10, 0.85]
+  # --- Lit LED saturation preservation ---
+  bloom_white_nom: [15.0, 65.0]
+  bloom_white_tail: [40.0, 130.0]
+  core_tint_boost_frac: 0.45
+  lit_bar_chroma_clean: 0.42
+  bloom_gain_nom: [0.85, 1.60]
+  bloom_gain_tail: [1.15, 2.45]
+  bloom_dilate_prob: 0.50
+  ca_max_px: 0.85
+  psf_sharp_prob: 0.55
+  psf_mild_prob: 0.30
+  psf_sharp_range: [0.15, 0.50]
+  psf_mild_range: [0.50, 0.85]
+  psf_mod_range: [0.85, 1.20]
+  ao_strength_range: [0.10, 0.26]
+  edge_spill_alpha: 0.30
+
+camera_isp:
+  nominal_prob: 0.40
+  dist_prob: 0.45
+  k1_range: [-0.18, 0.08]
+  k2_range: [-0.04, 0.04]
+  defocus_prob: 0.20
+  defocus_sigma_range: [0.25, 0.65]
+  nom_exp_range: [0.65, 1.15]
+  tail_exp_min: 0.12
+  tail_exp_max: 1.25
+  led_protect_gain: 0.90
+  led_shoulder_prob: 0.45
+  led_shoulder_range: [1.05, 1.28]
+  nom_awb_jitter: 0.05
+  tail_awb_jitter: 0.12
+  nom_black_level: [0.0, 6.0]
+  tail_black_level: [0.0, 14.0]
+  nom_read_noise: [0.3, 1.2]
+  tail_read_noise: [0.6, 2.2]
+  shot_noise_k: 0.18
+  chroma_noise_ratio: 0.25
+  jpeg_q_range: [78, 96]
+
+viz:
+  cell_px: 176
+  n_cols: 3

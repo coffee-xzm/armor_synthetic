@@ -8,3 +8,8 @@ outputs/
 **/*.blend
 .notify.env
 .env.notify
+**/build/
+**/.cache/
+deploy/outputs/
+deploy/.cache/
+.vscode/

@@ -439,3 +439,90 @@
 ![Zoomed Check: Verified B4 Big Armor Plates in 3600-4304](../results/figures/07_zoom_b4_big_check.jpg)
 
 ![Overview of Balanced-Infantry B4 Clip 3600-4304](../results/figures/08_clip_3600_4304_overview.jpg)
+
+---
+
+## 2026-12-30：`PlanA3_4000` 实测诊断、`deploy/` 低延迟重构与 `PlanA3b_8000`（全域 Roll `[-90°, 90°]` + 全域暗场/高增益 DR）
+
+### 1. `PlanA3_4000_MuSGD` 本地结果与 Loss 诊断
+- **数据构成**：`4,000` 正样本目标（`3,531` 保留，`469` 丢弃，`cross_pass_occ=7`）+ `800` 纯负样本（`400 rmuc + 400 coco`），`--uniform-7cls --off-prob 0.30 --big-prob 0.30 --degrade-v3b --plan-a3 --hikrobot-cam --hikrobot-prob 0.55 --no-erased-neg`，本地 `80 ep` 耗时 `36.07 min`。
+- **规范化验证集（`ds_clean_val_763`，`760` 图）**：
+  - `B3/R3@0.25`: `P=0.7069 / R=0.5740 / F1=0.6336`（`FP=3/116`, `kpt=3.92/2.56 px`, `PCK5=77.7%`, `NME=7.51/6.98%`, `colAcc=0.9861`）
+  - `ALL@0.25`: `F1=0.6705`；`EMPTY FP/100 @0.50`: `rmuc_val=0.0, neg_ext_val=0.5`
+- **全量验证集（`ds_clean_val_full`，`3,022` 图，与 XJTLU 背景存在 `1,868/3,200` 重叠）**：
+  - `B3/R3@0.25`: `P=0.7430 / R=0.6809 / F1=0.7106`（`colAcc=0.9792`）；`ALL@0.25`: `F1=0.7598`
+- **Loss 曲线横向对比**（`tmp/plan_a3_loss_curves.png`）：
+  - `PlanA_8000` (100ep): `val/box=1.266 / pose=0.429 / cls=0.868 / color=0.049`, `mAP50(P)=0.6443 @ep50`
+  - `PlanA2_8000` (70ep): `val/box=1.252 / pose=0.401 / cls=0.769 / color=0.042`, `mAP50(P)=0.6733 @ep59`
+  - `PlanA2_16000` (60ep): `val/box=1.251 / pose=0.395 / cls=0.766 / color=0.047`, `mAP50(P)=0.6920 @ep48`
+  - `PlanA3_4000` (80ep): `val/box=1.290 / pose=0.421 / cls=0.979 / color=0.076`, `mAP50(P)=0.6261 @ep55`（train loss 末轮仍高于 `PlanA2_8k/16k`，明显数据量不足；`val/cls` 与 `val/color` 差距最大）。
+- **远端 RTX 4090 基线**：
+  - `PlanA3_8000_MuSGD`（**已完成，`rc8=0`，`48.8 min`**，权重已拉回 `tmp/zs_3d_eval_plan_a3_8000_remote/` 并导出至 `deploy/models/PlanA3_8000/`）：
+    - 数据：`7,164` pos（`2,520 bf + 3,231 fp + 1,413 rmuc`，丢弃 `836`，`cross_pass_occ=23`）+ `1,600` neg（`800 rmuc + 800 coco`）。
+    - `ds_clean_val_763` (`760` 图): `Box mAP50/50-95 = 0.6722 / 0.3967`, `Pose mAP50/50-95 = 0.6858 / 0.6392`；`B3/R3@0.25 P=0.6905 / R=0.6380 / F1=0.6632`（`FP_other=8 / FP_bg=135`, `@0.50 FP_other=2 / FP_bg=89`, `kpt=3.59/2.55 px`, `PCK5=78.7%`, `NME=7.73/6.84%`, `colAcc=0.9843`）；`ALL@0.25 F1=0.6992`（`no2=60.9%, no3=63.8%, no4=70.2%, outpost=89.5%`）；`EMPTY FP/100 @0.50: rmuc_val=0.0, neg_ext_val=0.0`。
+    - `B3/R3@0.25` 分层召回（vs `PlanA3_4000`）：
+      - `diag`: `<35`: `52.5%` (`+9.1%`, 占总漏检 83%), `35-65`: `80.6%` (`+3.9%`), `65-110`: `84.8%`, `>110`: `87.5%`。
+      - `|yaw|`: `<15`: `76.3%` (`+5.1%`), `15-30`: `78.4%` (`+8.6%`), `30-45`: `65.0%` (`+6.9%`), `>45`: `40.3%` (`+3.9%`)。
+    - `ds_clean_val_full` (`3,022` 图): `B3/R3@0.25 P=0.7749 / R=0.7177 / F1=0.7452`（`FP_other=35 / FP_bg=112`, `@0.50 FP_other=12 / FP_bg=67`, `colAcc=0.9822`）；`ALL@0.25 F1=0.7888`。
+    - 样本与过滤统计：`prepare` `8,000` 帧 / `13,540` 块（7 类均衡 `1,869–1,993`，红/蓝/灰 `4,774 / 4,693 / 4,073`，`yaw`: `<15=19.8%, 15-30=22.9%, 30-45=24.6%, >45=32.8%`，`diag`: `<35=28.7%, 35-65=31.2%, 65-110=20.4%, >110=19.7%`）；丢弃 `836` 帧（`tiny=306, blown=270, low_contrast=179, slit=58, cross_pass_occ=23`）。
+    - 可视化产物：`tmp/plan_a3_8000_curves.png`、`tmp/plan_a3_8000_eval_breakdown.png`、`tmp/zs_3d_eval_plan_a3_8000_remote/v3b_preview_{grid,zoom}.jpg`。
+    - 主要问题：`diag < 35 px`（`52.5%`）与 `|yaw| > 45°`（`40.3%`）召回偏低；真实帧内 `FP_bg` 仍高（`@0.50` 仍有 `89`）；缺少大 roll 与暗场/高增益 DR（`val/cls_loss=0.920`, `val/color_loss=0.055`）；过滤丢弃 `tiny/blown` 过多（`576/836`）且部分极暗熄灭样本贴近噪声底。
+    - 离线部署（`hikrobot_raw1.mp4`, 5s, `CPU/sync`）: `231/300 (77.0%)`, `mean=28.61 ms (p95=35.32 ms)`, `Wall FPS=32.3`, `rec_dropped=0`。
+  - `PlanA3_16000_MuSGD`：**未完成（`rc16=137`，第 11/60 ep 被 SIGKILL）**，疑因并发双进程 `--cache ram` + `workers=12` 触发容器内存上限。如需补跑 `16k` 基线，建议单进程或 `--cache disk`。
+
+### 2. 实机回放问题定位与 `deploy/` 低延迟改造
+- **实机现象**（`hikrobot_PlanA3_4000_20261230_{160310,160438,160542}.mp4`）：
+  1. 大侧倾漏检：`free_pose` 原先限制 `roll ±28°`（80% `±12°`），`backfill_jitter` 限制 `Δroll ±10°`，导致 `-30°~-40°` 哨兵漏检。
+  2. 暗场高增益红蓝误判：并非 Bayer 解码错误（已验证 `COLOR_BayerRG2RGB` 正确），而是高增益 `gain=16.0` 下极暗背景（`mean BGR≈[4,5,5]`）+ 过曝白芯（`[255,255,255]`）+ 连续 AWB 漂移导致边缘大侧倾红板误判为蓝板。
+  3. 画面延迟：原 `async` + `THROUGHPUT` 模式、SDK 未设 `ImageNodeNum=1`、采集线程对丢弃帧也执行 `cvtColor`、主线程同步 `mp4v` 写视频。
+- **`deploy/` 改造（已编译通过）**：
+  - 新增 `VideoRecorder`（`deploy/{include,src}/video_recorder.{hpp,cpp}`）：参考 `/home/coffee/sp_vision_25/tools/recorder`，采用后台写线程 + 长度 `1` 非阻塞覆盖队列 + FPS 限频 + 默认 `.avi` `MJPG`（并增加 `--no-record`）。
+  - `deploy/config/deploy.json`：`infer_mode: "sync"`、`gain: 10.0`、模型指向 `PlanA3_4000`。
+  - `deploy/src/dualpose_detector.cpp`：CPU 或 `sync` 模式使用 `PerformanceMode::LATENCY`。
+  - `deploy/src/hikrobot_camera.cpp`：设置 `MV_CC_SetImageNodeNum(handle_, 1)`，将 `cv::cvtColor` 下沉到消费端 `read()` 中执行。
+
+### 3. `PlanA3b_8000` 全域 Roll + 全域暗场/高增益 DR（本地启动）
+- **改动代码**：
+  - `tools/pure_synth_v2.py`：新增 `--roll-max 90.0`（`free_pose` 均匀采样 `[-90°, 90°]`，pitch 放宽至 `[-22°, 28°]`，`backfill_jitter` `Δroll` 放宽至 `±25°`）与 `--full-dr`（将 `awb_jitter` 扩至 `U(0.04, 0.16)`；**在可见性检查之后**调用 `apply_dark_high_gain_dr`，防止暗场合法样本被 `low_contrast` 误杀；同时对 50% 纯背景负样本施加同分布暗场/高增益退化）。
+  - `tools/synth_3d_backfill.py`：新增 `apply_dark_high_gain_dr()`，对数均匀采样环境曝光 `[0.05, 1.15]`、保护高亮 LED 动态范围、暗场高增益下模拟白芯肩部放大 + 黑电平微扰 + 随 `1/sqrt(exp_scale)` 增强的亮度/色度噪点。
+- **启动配置**（`tmp/run_plan_a3b_8000_local.sh`，日志 `tmp/plan_a3b_8000_local.log`）：
+  - 数据量：`2,800 bf + 3,600 fp + 1,600 rmuc = 8,000` 正样本目标 + `1,600` 纯负样本（`800 rmuc + 800 coco`）。
+  - 渲染/合成：`--big-prob 0.30 --multi-plate-prob 0.35 --samples 12 --plan-a3 --roll-max 90.0 --full-dr --hikrobot-cam --hikrobot-prob 0.55 --degrade-v3b --no-erased-neg`。
+  - 训练：`PlanA3b_8000_MuSGD`, `80 ep`, `imgsz=640`, `batch=32`, `workers=6`, `--cache ram`, `fliplr=0.0`, `flipud=0.0`, `--val`, `--seed 42`, `--notify`。
+  - **已完成结果（本地 RTX 4060 Laptop，`68.34 min`，实际 `7,176` pos + `1,600` neg，丢弃 `824`）**：
+    - `ds_clean_val_763` (`760` 图): `Box mAP50/50-95 = 0.5740 / 0.3418`, `Pose mAP50/50-95 = 0.5881 / 0.5429`；`B3/R3@0.25 P=0.6747 / R=0.5600 / F1=0.6120`（`FP_other=2 / FP_bg=133`, `kpt=4.12/2.74 px`, `PCK5=74.3%`, `NME=7.90/7.01%`, **`colAcc=0.8286`**）；`ALL@0.25 F1=0.6436`；`EMPTY FP/100 @0.50: rmuc_val=0.0, neg_ext_val=0.5`。`>110 px` 召回升至 **`93.8%` (45/48)**（`<35 px` `42.4%`）。
+    - `ds_clean_val_full` (`3,022` 图): `B3/R3@0.25 P=0.7165 / R=0.6667 / F1=0.6907`（`FP_other=37 / FP_bg=149`, **`colAcc=0.8872`**）；`ALL@0.25 F1=0.7070`；`>110 px` 召回 **`91.8%` (89/97)**。
+    - 离线部署（`deploy/models/PlanA3b_8000/`, `hikrobot_raw1.mp4`, 5s, `CPU/sync`）: **`268/300 (89.3%)`**（vs `PlanA3_8000` `77.0%`, **`+12.3%`**）, `total=400`, `mean=20.22 ms (p95=22.64 ms)`, `Wall FPS=45.4`, `rec_dropped=0`。
+    - 关键风险：全量强暗场/高增益 + 宽 AWB 抖动导致 **`colAcc` 明显下降**（`0.9843 → 0.8286`）与小目标召回退步（`52.5% → 42.4%`）；待实机确认大侧倾/暗场表现后，后续用 Hydra 配置改为“常规主导 + 全域长尾”混合比例并收紧 AWB/噪点上限。
+  - **`PlanA3_8000` `FP_bg=89 @0.50` 抽检结论**（`tmp/plan_a3_8000_fp_bg_audit.jpg`）：
+    - 分布高度集中在 3 段：`7200-7399` (`36`)、`6000-6199` (`21`)、`5800-5999` (`17`)，合计 `74/89 (83%)`。
+    - 人工目视确认**绝大多数是验证集漏标真目标**：`5800-5999` 为真实亮灯 `#3`、`7200-7399` 为真实熄灭 `#3`、`6000-6199` 及 `6253` 为未标 `#5`（被误判成 `#3`）；真正无意义的纯背景误检在 36 张抽样中仅 `6969`（白圆圈）和 `5728`（蓝光边缘）等极少数。
+
+---
+
+## 2026-12-31：背景误检与 `cls_loss` 归因可视化诊断（`PlanA2_8000` → `PlanA3e_8000`）
+
+![cls_loss 与背景误检归因诊断](../results/figures/09_cls_loss_and_bg_fp_analysis.png)
+
+*数据来源：`tmp/cls_loss_bg_fp_stats.json`、各实验 `results.csv`、`deploy/models/*/PlanA*.xml` 在 `399` 张纯背景验证图（`rmuc_val + neg_ext_val`）上的 OpenVINO 推理统计。*
+
+### 1. 代码级监督机制（`thirdparty/armor-ulm/ultralytics-ulm/utils/loss.py:1569-1654`）
+- **`DualPoseLoss` 对背景锚点（`fg_mask == False`）仅激活 `cls_loss`（7 路独立 BCE，目标 `[0,0,0,0,0,0,0]`）**：
+  - `box` / `dfl` / `pose` 仅对正样本锚点生效；
+  - `color_loss`（`cv5`）仅在 `fg_mask` 上做 3 类交叉熵（`R / B / G`），**无 `background` 类**，背景锚点不产生颜色分支梯度。
+- 推理门控为 `max(cls_scores[0..6]) >= conf_thr`；一旦 `cls` 放过一个背景区域，`color` 分支只能被迫从 `{R, B, G}` 中选一个（无彩光干扰时多数落入 `gray_off`）。
+
+### 2. 训练 vs 真实验证 Loss 与空帧误检量化对照
+
+| 模型 | 末轮 `ep` | `box` (`tr/val`) | `pose` (`tr/val`) | **`cls` (`tr/val`)** | `color` (`tr/val`) | `mAP50(B)` | 空帧 FP `0.10 / 0.25 / 0.35 / 0.50` | `@0.25` 预测色 `R / B / G`（`G` 占比） |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `PlanA2_8000` | `70` | `0.5084 / 1.2578` | `0.1182 / 0.4050` | **`0.3553 / 0.8319`** | `0.0215 / 0.0436` | `0.6470` | `16 / 8 / 6 / 3` | `1 / 1 / 6`（`75%`） |
+| `PlanA3_8000` | `70` | `0.5594 / 1.2638` | `0.1236 / 0.4240` | **`0.3778 / 0.9380`** | `0.0180 / 0.0678` | `0.6581` | `14 / 7 / 3 / 0` | `0 / 1 / 6`（`86%`） |
+| `PlanA3b_8000` | `80` | `0.7851 / 1.4088` | `0.4168 / 0.7171` | **`0.6555 / 1.1220`** | `0.0925 / 0.2086` | `0.5673` | `18 / 6 / 2 / 1` | `1 / 2 / 3`（`50%`） |
+| `PlanA3c_8000` | `80` | `0.6550 / 1.3957` | `0.2278 / 0.5712` | **`0.4752 / 1.1740`** | `0.0493 / 0.0967` | `0.5495` | `43 / 23 / 10 / 3` | `3 / 3 / 17`（`74%`） |
+| `PlanA3e_8000` | `80` | `0.6522 / 1.4085` | `0.2522 / 0.6810` | **`0.4794 / 1.3195`** | `0.0368 / 0.0516` | `0.5192` | `59 / 18 / 10 / 2` | `4 / 0 / 14`（`78%`） |
+
+### 3. 核心结论与下一步约束
+1. **不是未收敛，而是 `train/val` 泛化差距**：`PlanA3e_8000` 在 `ep60 → ep80` 间 `train/cls_loss` 继续从 `0.6067` 降至 `0.4794`，但 `val/cls_loss` 在 `1.3232 → 1.3096 → 1.3195` 横盘；相对 `PlanA2_8000` 退步 **`+58.6%`**，而 `val/color_loss` 已压到 `0.0516`（接近最低）。
+2. **空帧误检与 `cls` 放行 + `G` 偏置强相关**：`399` 张空帧 `@0.25` 中，误检总数从 `PlanA3_8000` 的 `7` 升至 `PlanA3c/e` 的 `23 / 18`（`@0.10` 更升至 `43 / 59`），且 `74%–86%` 被归为 `gray_off`（`PlanA3b` 例外，因其 `colAcc` 退化）。
+3. **纯迁移改进方向（不做实景误检回灌）**：下一版 `PlanA3f_8000` 先保持现有 `DualPoseHead` 不变，做单层数据修复：① `gray_off` 补高亮中性反光；② 加入纯程序化结构化假板负样本（经同样 Layer 3 ISP）；③ 回退 `PlanA3e` 过激的灯条色度改法（`core_tint_boost_range` / `lit_bar_chroma_clean_range`）。若之后复杂背景 `gray_off` 误检仍高，再考虑单变量消融“亮灯 7 类 vs 熄灭 7 类”拆头方案。

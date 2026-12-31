@@ -1,0 +1,45 @@
+# First-principles post-pipeline visibility & identifiability criteria v2 (Hydra config)
+# Shared by both tools/eval_visibility_criteria.py and tools/proto_plan_a3c.py
+dataset:
+  exp_root: tmp/zs_3d_eval_plan_a3b_8000
+  ds_name: ds_plan_a3b_8000
+  img_prefix: v3b_
+  out_dir: tmp/visibility_fp_v2_demo
+  max_samples: 0          # 0 = evaluate all positive frames in dataset
+  seed: 42
+
+camera:
+  imgsz: 640              # Evaluate in the exact tensor resolution seen by YOLO
+
+geometry:
+  # Rayleigh / Bayer-2x2 sampling floor in imgsz=640 pixels
+  min_ray_sep_px: 3.0     # bar-gap-bar minimum perpendicular separation between L/R bars
+  min_bar_len_px: 4.0     # minimum projected lightbar length at 640
+
+digit:
+  # Own clean render_rgba vs final distorted image (robust IRLS inlier metrics)
+  min_inlier_frac: 0.45   # at least 45% of sticker must survive occlusion/glare
+  min_ncc_inlier: 0.35    # structural correlation on unoccluded sticker pixels
+  min_fisher_z: 3.0       # H0: rho=0 rejected at z>=3.0 (p < 0.0013)
+  min_snr_inlier: 0.55    # a * std(x_in) / sigma_in (drops pure snow, keeps dim readable)
+  inlier_mad_k: 3.5       # MAD residual cutoff for localized occlusion rejection (e.g. pellets)
+  inlier_occ_floor: 12.0  # minimum absolute residual (8-bit) before flagging a pixel occluded
+  sigma_quant_floor: 1.5  # quantization / JPEG noise floor (8-bit intensity)
+  sticker_y_lo: -0.50     # canonical sticker span relative to lightbar top (0.0)
+  sticker_y_hi: 1.46      # canonical sticker span relative to lightbar bottom (1.0)
+  sticker_x_lo: 0.14      # exclude left lightbar strip
+  sticker_x_hi: 0.86      # exclude right lightbar strip
+  sticker_pad_y: 0.03
+  canonical_w: 44
+  canonical_h: 88
+
+color:
+  # Background-relative lightbar chroma SNR: delta_rb = (R-B)_bar - median((R-B)_ref)
+  min_z_col_rel: 2.5      # ~0.6% one-sided false-sign rate relative to local plate cast
+  bar_band_ratio: 0.08    # narrow bar sampling strip (prevents thin-bar dilution on wide plates)
+  top_quantile: 0.85      # top 15% most chromatic bar pixels (survives white core & black background)
+  sigma_chroma_floor: 4.0 # minimum chroma noise floor (JPEG / Bayer)
+
+viz:
+  n_cols: 6
+  cell_px: 192

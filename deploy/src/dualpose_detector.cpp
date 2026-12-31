@@ -98,11 +98,54 @@ float box_iomin(const cv::Rect2f& a, const cv::Rect2f& b) {
     return ma > 1e-6f ? inter / ma : 0.0f;
 }
 
-// Decodes DualPoseHead output [1, 26, 8400]:
+// Decodes legacy DualPoseHead output [1, 26, 8400]:
 //   [0..3]   cx, cy, w, h
-//   [4..10]  7 vehicle class probabilities
-//   [11..22] 4 keypoints * (x, y, vis_logit) in order [lt, lb, rb, rt]
+//   [4..10]  7 vehicle class probabilities (sigmoid)
+//   [11..22] 4 keypoints * (x, y, vis_prob) in order [lt, lb, rb, rt]
 //   [23..25] 3 color logits (0=red, 1=blue, 2=gray_off)
+std::vector<ArmorResult> finish_nms_and_iomin(std::vector<std::pair<ArmorResult, float>>& cands,
+                                              const ModelConfig& cfg) {
+    if (cands.empty()) return {};
+
+    // Per-class NMS (IoU = cfg.nms_threshold)
+    std::vector<std::size_t> order(cands.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return cands[a].second > cands[b].second;
+    });
+
+    std::vector<std::size_t> nms_keep;
+    nms_keep.reserve(order.size());
+    for (std::size_t idx : order) {
+        bool suppressed = false;
+        for (std::size_t k : nms_keep) {
+            if (cands[idx].first.class_id == cands[k].first.class_id &&
+                box_iou(cands[idx].first.box, cands[k].first.box) > cfg.nms_threshold) {
+                suppressed = true;
+                break;
+            }
+        }
+        if (!suppressed) nms_keep.push_back(idx);
+    }
+
+    // Containment suppression (IoMin >= cfg.iomin_threshold), matching recognize_all.py
+    std::vector<ArmorResult> results;
+    results.reserve(nms_keep.size());
+    for (std::size_t idx : nms_keep) {
+        bool contained = false;
+        for (const auto& kept : results) {
+            if (box_iomin(cands[idx].first.box, kept.box) >= cfg.iomin_threshold) {
+                contained = true;
+                break;
+            }
+        }
+        if (!contained) {
+            results.push_back(std::move(cands[idx].first));
+        }
+    }
+    return results;
+}
+
 std::vector<ArmorResult> decode_dualpose(const float* data,
                                          std::size_t rows,
                                          std::size_t cols,
@@ -114,11 +157,7 @@ std::vector<ArmorResult> decode_dualpose(const float* data,
                                  std::to_string(rows) + " cols=" + std::to_string(cols));
     }
 
-    struct Cand {
-        ArmorResult res;
-        float score;
-    };
-    std::vector<Cand> cands;
+    std::vector<std::pair<ArmorResult, float>> cands;
     cands.reserve(64);
 
     for (std::size_t i = 0; i < cols; ++i) {
@@ -169,48 +208,116 @@ std::vector<ArmorResult> decode_dualpose(const float* data,
             const float ky = (data[(11 + k * 3 + 1) * cols + i] - meta.pad_y) / meta.scale;
             r.points[k] = cv::Point2f(kx, ky);
         }
-        cands.push_back({std::move(r), best_score});
+        cands.emplace_back(std::move(r), best_score);
     }
 
-    if (cands.empty()) return {};
+    return finish_nms_and_iomin(cands, cfg);
+}
 
-    // Per-class NMS (IoU = cfg.nms_threshold)
-    std::vector<std::size_t> order(cands.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-        return cands[a].score > cands[b].score;
-    });
+// Decodes quantization-friendly raw12 outputs (3 FPN scales x {box, cls, kpt, col}):
+//   box_p{3,4,5}: [1, 64, H, W]  raw DFL logits (4 sides x 16 bins)
+//   cls_p{3,4,5}: [1,  7, H, W]  raw logits (or sigmoid probs if cls_is_prob=true)
+//   kpt_p{3,4,5}: [1, 12, H, W]  raw (dx, dy, vis_logit) x 4
+//   col_p{3,4,5}: [1,  3, H, W]  raw color logits (0=R, 1=B, 2=G)
+std::vector<ArmorResult> decode_dualpose_raw12(const std::array<ov::Tensor, 12>& outs,
+                                               bool cls_is_prob,
+                                               const LetterboxMeta& meta,
+                                               const ModelConfig& cfg,
+                                               int my_color) {
+    constexpr int kRegMax = 16;
+    constexpr std::array<float, 3> kStrides = {8.0f, 16.0f, 32.0f};
+    const float clamped_thr = std::clamp(cfg.score_threshold, 1e-6f, 1.0f - 1e-6f);
+    const float score_gate = cls_is_prob ? cfg.score_threshold
+                                         : std::log(clamped_thr / (1.0f - clamped_thr));
 
-    std::vector<std::size_t> nms_keep;
-    nms_keep.reserve(order.size());
-    for (std::size_t idx : order) {
-        bool suppressed = false;
-        for (std::size_t k : nms_keep) {
-            if (cands[idx].res.class_id == cands[k].res.class_id &&
-                box_iou(cands[idx].res.box, cands[k].res.box) > cfg.nms_threshold) {
-                suppressed = true;
-                break;
+    std::vector<std::pair<ArmorResult, float>> cands;
+    cands.reserve(64);
+
+    for (std::size_t s = 0; s < 3; ++s) {
+        const auto box_shape = outs[4 * s + 0].get_shape();
+        const std::size_t gh = box_shape[2];
+        const std::size_t gw = box_shape[3];
+        const std::size_t hw = gh * gw;
+        const float stride = kStrides[s];
+
+        const float* box_p = outs[4 * s + 0].data<const float>();
+        const float* cls_p = outs[4 * s + 1].data<const float>();
+        const float* kpt_p = outs[4 * s + 2].data<const float>();
+        const float* col_p = outs[4 * s + 3].data<const float>();
+
+        for (std::size_t idx = 0; idx < hw; ++idx) {
+            int best_cls = 0;
+            float best_val = cls_p[idx];
+            for (int c = 1; c < 7; ++c) {
+                const float v = cls_p[static_cast<std::size_t>(c) * hw + idx];
+                if (v > best_val) {
+                    best_val = v;
+                    best_cls = c;
+                }
             }
+            if (best_val < score_gate) continue;
+            const float best_score = cls_is_prob ? best_val : sigmoid(best_val);
+
+            int best_col = 0;
+            float best_col_logit = col_p[idx];
+            for (int c = 1; c < 3; ++c) {
+                const float l = col_p[static_cast<std::size_t>(c) * hw + idx];
+                if (l > best_col_logit) {
+                    best_col_logit = l;
+                    best_col = c;
+                }
+            }
+            if (my_color == 0 && best_col == 0) continue;
+            if (my_color == 1 && best_col == 1) continue;
+
+            // DFL softmax expectation only on surviving anchors.
+            std::array<float, 4> dist{};
+            for (int side = 0; side < 4; ++side) {
+                const std::size_t base_ch = static_cast<std::size_t>(side * kRegMax);
+                float max_l = box_p[base_ch * hw + idx];
+                for (int b = 1; b < kRegMax; ++b) {
+                    const float l = box_p[(base_ch + b) * hw + idx];
+                    if (l > max_l) max_l = l;
+                }
+                float sum_e = 0.0f;
+                float exp_w = 0.0f;
+                for (int b = 0; b < kRegMax; ++b) {
+                    const float e = std::exp(box_p[(base_ch + b) * hw + idx] - max_l);
+                    sum_e += e;
+                    exp_w += e * static_cast<float>(b);
+                }
+                dist[static_cast<std::size_t>(side)] = exp_w / std::max(sum_e, 1e-12f);
+            }
+
+            const float gx = static_cast<float>(idx % gw);
+            const float gy = static_cast<float>(idx / gw);
+            const float ax = gx + 0.5f;
+            const float ay = gy + 0.5f;
+            const float x1 = ((ax - dist[0]) * stride - meta.pad_x) / meta.scale;
+            const float y1 = ((ay - dist[1]) * stride - meta.pad_y) / meta.scale;
+            const float x2 = ((ax + dist[2]) * stride - meta.pad_x) / meta.scale;
+            const float y2 = ((ay + dist[3]) * stride - meta.pad_y) / meta.scale;
+
+            ArmorResult r;
+            r.box = cv::Rect2f(x1, y1, std::max(0.0f, x2 - x1), std::max(0.0f, y2 - y1));
+            r.class_id = best_cls;
+            r.color_id = best_col;
+            r.score = best_score;
+            r.class_name = armor_class_name(best_cls);
+            r.color_name = armor_color_name(best_col);
+            r.points.resize(4);
+            for (int k = 0; k < 4; ++k) {
+                const float dx = kpt_p[static_cast<std::size_t>(k * 3 + 0) * hw + idx];
+                const float dy = kpt_p[static_cast<std::size_t>(k * 3 + 1) * hw + idx];
+                const float kx = ((dx * 2.0f + gx) * stride - meta.pad_x) / meta.scale;
+                const float ky = ((dy * 2.0f + gy) * stride - meta.pad_y) / meta.scale;
+                r.points[static_cast<std::size_t>(k)] = cv::Point2f(kx, ky);
+            }
+            cands.emplace_back(std::move(r), best_score);
         }
-        if (!suppressed) nms_keep.push_back(idx);
     }
 
-    // Containment suppression (IoMin >= cfg.iomin_threshold), matching recognize_all.py
-    std::vector<ArmorResult> results;
-    results.reserve(nms_keep.size());
-    for (std::size_t idx : nms_keep) {
-        bool contained = false;
-        for (const auto& kept : results) {
-            if (box_iomin(cands[idx].res.box, kept.box) >= cfg.iomin_threshold) {
-                contained = true;
-                break;
-            }
-        }
-        if (!contained) {
-            results.push_back(std::move(cands[idx].res));
-        }
-    }
-    return results;
+    return finish_nms_and_iomin(cands, cfg);
 }
 
 }  // namespace
@@ -240,6 +347,8 @@ struct DualPoseDetector::Impl {
     bool has_pending = false;
     std::size_t out_rows = 0;
     std::size_t out_cols = 0;
+    bool is_raw12 = false;
+    bool raw12_cls_is_prob = false;
     std::deque<QueuedFrame> queue;
 
     explicit Impl(const ModelConfig& config) : cfg(config) {
@@ -248,6 +357,21 @@ struct DualPoseDetector::Impl {
         }
 
         std::shared_ptr<ov::Model> model = core.read_model(cfg.model_path);
+        const std::size_t n_out = model->outputs().size();
+        if (n_out == 12) {
+            is_raw12 = true;
+            const auto cls_names = model->outputs()[1].get_names();
+            for (const auto& nm : cls_names) {
+                if (nm.find("cls_prob") != std::string::npos) {
+                    raw12_cls_is_prob = true;
+                    break;
+                }
+            }
+        } else if (n_out != 1) {
+            throw std::runtime_error("Expected 1 (legacy [1,26,N]) or 12 (raw12) model outputs, got " +
+                                     std::to_string(n_out));
+        }
+
         ov::preprocess::PrePostProcessor ppp(model);
         // Same OpenVINO PrePostProcessor pattern as SZU NNdeployment:
         // BGR u8 NHWC -> RGB f32 NCHW / 255
@@ -260,15 +384,19 @@ struct DualPoseDetector::Impl {
             .convert_color(ov::preprocess::ColorFormat::RGB)
             .scale(255.0f);
         ppp.input().model().set_layout("NCHW");
-        ppp.output().tensor().set_element_type(ov::element::f32);
+        for (std::size_t i = 0; i < n_out; ++i) {
+            ppp.output(i).tensor().set_element_type(ov::element::f32);
+        }
         model = ppp.build();
 
-        const auto out_shape = model->output().get_shape();
-        if (out_shape.size() != 3 || out_shape[0] != 1) {
-            throw std::runtime_error("Expected output shape [1, 26, N]");
+        if (!is_raw12) {
+            const auto out_shape = model->output().get_shape();
+            if (out_shape.size() != 3 || out_shape[0] != 1) {
+                throw std::runtime_error("Expected output shape [1, 26, N]");
+            }
+            out_rows = out_shape[1];
+            out_cols = out_shape[2];
         }
-        out_rows = out_shape[1];
-        out_cols = out_shape[2];
 
         ov::AnyMap compile_cfg;
         // On CPU with 1-2 requests, LATENCY avoids multi-stream core splitting that inflates frame delay.
@@ -290,7 +418,9 @@ struct DualPoseDetector::Impl {
                   << " | device=" << cfg.device
                   << " | mode=" << cfg.infer_mode
                   << " | input=" << cfg.input_size << "x" << cfg.input_size
-                  << " | output=[1," << out_rows << "," << out_cols << "]"
+                  << (is_raw12
+                          ? (std::string(" | layout=raw12(") + (raw12_cls_is_prob ? "cls_prob" : "cls_logit") + ")")
+                          : (" | output=[1," + std::to_string(out_rows) + "," + std::to_string(out_cols) + "]"))
                   << " | conf=" << cfg.score_threshold
                   << std::endl;
     }
@@ -311,9 +441,18 @@ struct DualPoseDetector::Impl {
         QueuedFrame qf = std::move(queue.front());
         queue.pop_front();
         const double infer_ms = std::chrono::duration<double, std::milli>(done - qf.submit_time).count();
-        const ov::Tensor out_tensor = requests[s].get_output_tensor();
-        const float* out_ptr = out_tensor.data<const float>();
-        auto results = decode_dualpose(out_ptr, out_rows, out_cols, qf.meta, cfg, my_color);
+        std::vector<ArmorResult> results;
+        if (is_raw12) {
+            std::array<ov::Tensor, 12> outs;
+            for (std::size_t i = 0; i < 12; ++i) {
+                outs[i] = requests[s].get_output_tensor(i);
+            }
+            results = decode_dualpose_raw12(outs, raw12_cls_is_prob, qf.meta, cfg, my_color);
+        } else {
+            const ov::Tensor out_tensor = requests[s].get_output_tensor();
+            const float* out_ptr = out_tensor.data<const float>();
+            results = decode_dualpose(out_ptr, out_rows, out_cols, qf.meta, cfg, my_color);
+        }
         return DetectionFrame{std::move(qf.image), std::move(results), infer_ms};
     }
 };

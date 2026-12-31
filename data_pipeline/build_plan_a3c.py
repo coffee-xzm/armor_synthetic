@@ -190,6 +190,13 @@ def layer2_fuse_armor_pass(
     # 3. HDR lightbar white-core + colored additive bloom for ALL visible plates in this pass
     bloom = np.zeros((h, w, 3), dtype=np.float32)
     if is_off:
+        darkened_off = False
+        dark_prob = float(cfg_f.get("off_dark_gain_prob", 0.0))
+        if dark_prob > 0.0 and rng.random() < dark_prob:
+            dark_rng = cfg_f.get("off_dark_gain_range", [0.28, 0.65])
+            dark_gain = float(rng.uniform(float(dark_rng[0]), float(dark_rng[1])))
+            fg_bgr = fg_bgr * dark_gain
+            darkened_off = True
         sheen_prob = float(cfg_f.get("off_bar_sheen_prob", 0.0))
         if sheen_prob > 0.0 and rng.random() < sheen_prob:
             bar_mask_off = np.zeros((h, w), dtype=np.float32)
@@ -207,6 +214,8 @@ def layer2_fuse_armor_pass(
             if sheen_rng is None:
                 sheen_rng = cfg_f.get("off_bar_sheen_range", [0.10, 0.65])
             sheen_add = float(rng.uniform(float(sheen_rng[0]), float(sheen_rng[1]))) * 95.0
+            if darkened_off:
+                sheen_add *= 0.25
             fg_bgr = fg_bgr + (bar_mask_off * alpha)[..., None] * sheen_add
     else:
         led_spatial_mask = np.zeros((h, w), dtype=np.float32)
@@ -226,7 +235,16 @@ def layer2_fuse_armor_pass(
             tint_bgr = np.array([float(rng.uniform(0.02, 0.10)), float(rng.uniform(0.10, 0.28)), 1.0], dtype=np.float32)
         else:
             led_ch = np.maximum(fg_bgr[:, :, 0] - 0.55 * fg_bgr[:, :, 2], fg_gray)
-            tint_bgr = np.array([1.0, float(rng.uniform(0.24, 0.72)), float(rng.uniform(0.02, 0.14))], dtype=np.float32)
+            cyan_prob = float(cfg_f.get("blue_cyan_tail_prob", 0.0))
+            if cyan_prob > 0.0 and rng.random() < cyan_prob:
+                g_rng = cfg_f.get("blue_cyan_g_range", [0.68, 0.96])
+                r_rng = cfg_f.get("blue_cyan_r_range", [0.14, 0.52])
+                tint_bgr = np.array(
+                    [1.0, float(rng.uniform(float(g_rng[0]), float(g_rng[1]))), float(rng.uniform(float(r_rng[0]), float(r_rng[1])))],
+                    dtype=np.float32,
+                )
+            else:
+                tint_bgr = np.array([1.0, float(rng.uniform(0.24, 0.72)), float(rng.uniform(0.02, 0.14))], dtype=np.float32)
 
         led_core = np.clip((led_ch - 140.0) / 115.0, 0.0, 1.5) * alpha * led_spatial_mask
         if rng.random() < float(cfg_f.bloom_dilate_prob):
@@ -361,6 +379,43 @@ def layer3_camera_isp_multi(
         sig = float(rng.uniform(float(cfg_isp.defocus_sigma_range[0]), float(cfg_isp.defocus_sigma_range[1])))
         out = cv2.GaussianBlur(out, (0, 0), sigmaX=sig)
 
+    # 2b. Optional symmetric wire-mesh/fence occlusion (identical for pos & neg)
+    mesh_applied = False
+    mesh_prob = float(cfg_isp.get("mesh_occ_prob", 0.0))
+    if mesh_prob > 0.0 and rng.random() < mesh_prob:
+        mesh_applied = True
+        a_rng = cfg_isp.get("mesh_occ_alpha_range", [0.35, 0.78])
+        p_rng = cfg_isp.get("mesh_occ_pitch_range", [18, 38])
+        t_rng = cfg_isp.get("mesh_occ_thick_range", [1, 2])
+        m_alpha = float(rng.uniform(float(a_rng[0]), float(a_rng[1])))
+        pitch = int(rng.integers(int(p_rng[0]), int(p_rng[1]) + 1))
+        thick = int(rng.integers(int(t_rng[0]), int(t_rng[1]) + 1))
+        angle = float(rng.choice([45.0, -45.0]) if rng.random() < 0.20 else rng.uniform(-18.0, 18.0))
+        pad = int(math.hypot(h, w) * 0.5)
+        gh, gw = h + 2 * pad, w + 2 * pad
+        grid = np.zeros((gh, gw), dtype=np.float32)
+        ox = int(rng.integers(0, pitch))
+        oy = int(rng.integers(0, pitch))
+        for x in range(ox, gw, pitch):
+            cv2.line(grid, (x, 0), (x, gh - 1), 1.0, thick)
+        for y in range(oy, gh, pitch):
+            cv2.line(grid, (0, y), (gw - 1, y), 1.0, thick)
+        rot_m = cv2.getRotationMatrix2D((gw * 0.5, gh * 0.5), angle, 1.0)
+        grid_r = cv2.warpAffine(grid, rot_m, (gw, gh), flags=cv2.INTER_LINEAR, borderValue=0.0)
+        mask_m = grid_r[pad : pad + h, pad : pad + w]
+        if rng.random() < float(cfg_isp.get("mesh_occ_partial_prob", 0.50)):
+            rw = int(w * rng.uniform(0.45, 0.90))
+            rh = int(h * rng.uniform(0.45, 0.90))
+            rx0 = int(rng.integers(0, max(1, w - rw + 1)))
+            ry0 = int(rng.integers(0, max(1, h - rh + 1)))
+            win = np.zeros((h, w), dtype=np.float32)
+            win[ry0 : ry0 + rh, rx0 : rx0 + rw] = 1.0
+            mask_m = mask_m * win
+        base_v = float(rng.uniform(5.0, 58.0))
+        wire_bgr = np.clip(base_v + rng.uniform(-5.0, 5.0, size=3), 0.0, 255.0).astype(np.float32)
+        m3 = np.clip(mask_m * m_alpha, 0.0, 1.0)[..., None]
+        out = out * (1.0 - m3) + wire_bgr[None, None, :] * m3
+
     # 3. Single-pass exposure DR (4/6 nominal/tail split) + gentle LED shoulder
     if is_nom:
         exp_scale = float(rng.uniform(float(cfg_isp.nom_exp_range[0]), float(cfg_isp.nom_exp_range[1])))
@@ -426,6 +481,7 @@ def layer3_camera_isp_multi(
         "exp_scale": round(exp_scale, 3),
         "bl": round(bl, 2),
         "jpeg_q": jpeg_q,
+        "mesh_occ": mesh_applied,
     }
     return out_dec, kps_out, jpeg_bytes, isp_meta
 

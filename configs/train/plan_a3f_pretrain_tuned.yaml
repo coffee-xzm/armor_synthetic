@@ -1,0 +1,32 @@
+# @package _global_
+# Stage A: PlanA3f_Pretrain_Tuned_8000_MuSGD — single-variable recipe ablation vs local PlanA3f_Pretrain_8000.
+# Same ds_plan_a3f_8000 (already on xdopuzfw-btts819b), DualPoseHead, and yolo26n-pose.pt init;
+# lowers lr0 (0.01 -> 0.004), shortens schedule (80 -> 55 ep around ep51 peak), saves every 10 ep.
+train:
+  exp_root: tmp/zs_3d_eval_plan_a3f_8000
+  ds_name: ds_plan_a3f_8000
+  run_name: PlanA3f_Pretrain_Tuned_8000_MuSGD
+  model_cfg: thirdparty/armor-ulm/ultralytics-ulm/cfg/models/26/yolo26n-armor-dual-pose.yaml
+  pretrained: /root/gpufree-data/armor_learning/weights/yolo26n-pose.pt
+  epochs: 55
+  imgsz: 640
+  batch: 32
+  workers: 8
+  cache: ram
+  device: 0
+  seed: 42
+  optimizer: MuSGD
+  lr0: 0.004
+  lrf: 0.01
+  cos_lr: true
+  close_mosaic: 10
+  fliplr: 0.0
+  flipud: 0.0
+  amp: true
+  val: true
+  hsv_h: 0.015
+  hsv_s: 0.70
+  hsv_v: 0.40
+  save_period: 10
+  save_summary: tmp/zs_3d_eval_plan_a3f_8000/train_pretrain_tuned_summary.json
+  notify: false

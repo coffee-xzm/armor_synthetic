@@ -163,3 +163,34 @@
   - `PlanA3c`（三层单次 ISP）通过 v2 门控 **`384/400 (96.0%)`**（数字失败 **`4`**、中位 `ncc=0.975`、`snr=5.160` 翻倍）；
   - 全量 `PlanA3b_8000`（`7,176` 张）v2 门控救回 `bf_830 / fp_146_r2 / fp_241 / fp_1902 / fp_1084`，仍精准拦下纯雪花/眩光 `bf_2178 / bf_5454 / bf_6508 / bf_5722 / rmuc_00763 / fp_2307`。
 - **代码位置**：`configs/visibility/first_principles.yaml`、`configs/synth/plan_a3c.yaml`、`configs/synth/plan_a3c_build.yaml`、`tools/visibility_gate.py`、`tools/eval_visibility_criteria.py`、`tools/proto_plan_a3c.py`、`tools/build_plan_a3c.py`。
+
+## ADR-10：`PlanA3f_8000` 纯 sim-to-real 四层合成管线定稿与可视化总览
+
+- **可视化总览图**：![PlanA3f_8000 合成管线总览](../results/figures/10_synthetic_pipeline_overview.png)
+  - 图内展示了真实中间帧 `fp_4455`（蓝 4 号、`free_pose`）从 Layer 1 到 Layer 4 的逐层像素演变、三类对称 ISP 负样本、`ISP Residual |L3 - L2| × 3` 残差图，以及 `ds_plan_a3f_8000` 的真实数据漏斗、构成比例与视角保留率。
+- **管线结构（`data_pipeline/`，配置：`configs/synth/plan_a3f_build.yaml`）**：
+  1. **Layer 1（3D 渲染先验）**：干净背景 `erased_bg` + Blender Cycles 无光晕 `render_rgba`（来自 `free_pose`、`backfill_jitter`、`rmuc_free_pose` 三条轨迹）。
+  2. **Layer 2（前景光学融合，`layer2_fuse_armor_pass`）**：
+     - 贴纸中调对齐场景 `p90`（`wb_soft_scale_lit=wb_soft_scale_off=0.0`，不碰相机级白平衡/黑电平/底噪）；
+     - 亮灯（`R/B`）：恢复自然 HDR 白芯与双尺度彩色 bloom（`core_tint_boost_range=[0,0]`、`lit_bar_chroma_clean_range=[0,0]`）；
+     - 熄灯（`G`）：破除亮度捷径——`off_neutralize_prob=1.0` + 零均值对称色偏 + 宽域中性反光条（`off_bar_sheen_prob=0.65`、`[0.05, 1.35]` / tail `[0.50, 2.40]`）；
+     - 轻微色差 CA（`ca_max_px=0.85`）→ 单次前景 PSF 模糊 → AO 接触阴影 + 边缘溢色。
+     - 多 pass 时执行跨 pass 遮挡检查（后层 alpha 覆盖前层目标 `> 20%` 则丢弃整帧）。
+  3. **Layer 3（单次物理全球快门 ISP，`layer3_camera_isp_multi`，正负 100% 对称）**：
+     - 常规桶 **`40%`** / 长尾桶 **`60%`**，严格按物理顺序执行一次：
+       1. 径向畸变（`p=0.45`, `k1∈[-0.18, 0.08]`, `k2∈[-0.04, 0.04]`）+ 6 次不动点逆映射 + GT 4 角点精确前向映射；
+       2. 可选全局失焦（`p=0.20`, `σ∈[0.25, 0.65]`）；
+       3. 曝光 DR（常规 `[0.65, 1.15]` / 长尾对数均匀 `[0.12, 1.25]`）+ LED 保护（`0.90`）与压制肩部（`p=0.45`, `[1.05, 1.28]`）；
+       4. 单次连续 AWB 抖动（常规 `±5%` / 长尾 `±12%`）；
+       5. **传感器底噪**（位于 `BayerRG8` 之前）：黑电平抬升（常规 `[0, 6]` / 长尾 `[0, 14]`）+ 散粒噪声（`k=0.18`）+ 读出噪声（常规 `[0.3, 1.2]` / 长尾 `[0.6, 2.2]`），按 `inv_s = min(1/sqrt(max(exp, 0.12)), 2.8)` 随暗场高增益放大，色度噪声占比压至 `0.25`（亮度主导，抑制彩色雪花）；
+       6. `BayerRG8` 镶嵌 → `COLOR_BayerRG2RGB` 双线性去马赛克；
+       7. JPEG 编码/解码往返（`q∈[78, 96)`）。
+  4. **Layer 4（终图后第一性原理可见性门控 @640，`data_pipeline/visibility_gate.py`）**：在最终解码 JPEG 上同时校验几何（`cos_los>0`、逆时针绕序、`d_perp_640>=3.0px`、`eh_640>=4.0px`）、数字（IRLS 内点 `>=0.45`、`NCC>=0.35`、`Fisher-z>=3.0`、`SNR>=0.55`）与颜色（相对背景色差 SNR `z_col_rel>=2.5`，`gray_off` 上限 `max_z_col_gray_rel=5.5`）。
+- **负样本池（纯 sim-to-real，零实机误检回灌，全部过同一 Layer 3 ISP）**：
+  - `rmuc` 干净场帧 **`800`** + `coco/imagenet` **`800`** + `procedural_hard_negs.py` 程序化假板结构 **`400`**（排除装甲板数字 `0..6` 的非装甲字母、箭头、单条、非平行双条、螺钉、方框等）= **`2,000`**。
+- **数据集实测统计（`ds_plan_a3f_8000`）**：
+  - 输入 `8,000` 帧 → 保留正样本 **`6,888` 帧（`86.1%`）**、丢弃 `1,112` 帧（`color 703` / `digit 234` / `geom 167` / `cross_pass_occ 8`）；
+  - 保留实例 **`12,371`**（`big=2,930 / small=9,441`；`R=4,478 / B=4,525 / G=3,368`）；正样本来源 `free_pose=3,117` / `backfill_jitter=2,400` / `rmuc_free_pose=1,371`；
+  - 极斜视角 `cos_los ∈ (0.0, 0.2]` 仍保留 **`52%`**（`15/29`），全局中位 `NCC=0.981`、`SNR=5.967`、`z_col_eff_lit=11.99`；
+  - 最终训练集 **`8,888`** 张（`6,888 + 2,000`），验证集 **`760`** 张。
+- **代码位置**：`data_pipeline/build_plan_a3c.py`、`data_pipeline/visibility_gate.py`、`data_pipeline/procedural_hard_negs.py`、`configs/synth/plan_a3f_build.yaml`、`configs/visibility/first_principles.yaml`、`results/figures/10_synthetic_pipeline_overview.png`。

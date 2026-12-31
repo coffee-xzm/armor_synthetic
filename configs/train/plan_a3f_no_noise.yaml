@@ -1,0 +1,30 @@
+# @package _global_
+# PlanA3f_NoNoise_8000 training config — single-variable ablation vs PlanA3f_8000 (local RTX 4060 Laptop).
+# Uses the exact same stock DualPoseHead and hyperparameters as PlanA3f_8000,
+# trained on ds_plan_a3f_no_noise_8000 (Layer 3 black_level / read_noise / shot_noise_k = 0).
+train:
+  exp_root: tmp/zs_3d_eval_plan_a3f_no_noise_8000
+  ds_name: ds_plan_a3f_no_noise_8000
+  run_name: PlanA3f_NoNoise_8000_MuSGD
+  model_cfg: thirdparty/armor-ulm/ultralytics-ulm/cfg/models/26/yolo26n-armor-dual-pose.yaml
+  epochs: 80
+  imgsz: 640
+  batch: 32
+  workers: 6
+  cache: ram
+  device: 0
+  seed: 42
+  optimizer: MuSGD
+  lr0: 0.01
+  lrf: 0.01
+  cos_lr: true
+  close_mosaic: 10
+  fliplr: 0.0
+  flipud: 0.0
+  amp: true
+  val: true
+  hsv_h: 0.015
+  hsv_s: 0.70
+  hsv_v: 0.40
+  save_summary: tmp/zs_3d_eval_plan_a3f_no_noise_8000/train_no_noise_summary.json
+  notify: true

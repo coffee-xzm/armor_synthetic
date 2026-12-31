@@ -1,7 +1,7 @@
 {
   "model": {
     "name": "PlanA3f_8000_MuSGD_best",
-    "xml": "models/PlanA3f_8000/PlanA3f_8000.xml",
+    "xml": "models/SimRealMix_GKD_MuSGD_raw12_sig/SimRealMix_GKD_MuSGD_raw12_sig.xml",
     "infer_mode": "sync",
     "device": "CPU",
     "input_size": 640,
@@ -12,8 +12,8 @@
   },
   "camera": {
     "camera_name": "hikrobot",
-    "exposure_ms": 2.5,
-    "gain": 16.9,
+    "exposure_ms": 3.5,
+    "gain": 10.9,
     "vid_pid": "2bdf:0001",
     "frame_rate": 150.0
   },

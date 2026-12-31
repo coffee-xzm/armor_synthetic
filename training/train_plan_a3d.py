@@ -72,11 +72,22 @@ def main(cfg: DictConfig) -> None:
         "hsv_s": float(tc.hsv_s),
         "hsv_v": float(tc.hsv_v),
     }
+    pretrained = str(tc.get("pretrained", "") or "").strip()
+    if pretrained:
+        overrides["pretrained"] = pretrained
+    if tc.get("freeze", None) is not None:
+        overrides["freeze"] = int(tc.freeze)
+    if tc.get("save_period", None) is not None:
+        overrides["save_period"] = int(tc.save_period)
+    if tc.get("patience", None) is not None:
+        overrides["patience"] = int(tc.patience)
 
     print(
         f"\n================ TRAINING {run_name} "
-        f"(opt={tc.optimizer}, epochs={tc.epochs}, batch={tc.batch}, "
-        f"hsv_h={tc.hsv_h}, hsv_s={tc.hsv_s}, hsv_v={tc.hsv_v}) ================",
+        f"(opt={tc.optimizer}, epochs={tc.epochs}, lr0={tc.lr0}, batch={tc.batch}, "
+        f"hsv_h={tc.hsv_h}, hsv_s={tc.hsv_s}, hsv_v={tc.hsv_v}, "
+        f"pretrained={pretrained or 'none'}, freeze={overrides.get('freeze', 'none')}, "
+        f"save_period={overrides.get('save_period', -1)}) ================",
         flush=True,
     )
     t0 = time.time()
@@ -108,6 +119,7 @@ def main(cfg: DictConfig) -> None:
     summary_out.parent.mkdir(parents=True, exist_ok=True)
     result = {
         "run_name": run_name,
+        "pretrained": pretrained or None,
         "optimizer": str(tc.optimizer),
         "fliplr": float(tc.fliplr),
         "hsv_h": float(tc.hsv_h),

@@ -48,11 +48,12 @@ def extract_latest_section(markdown: str) -> tuple[str, list[tuple[str, str]]]:
 
 
 def extract_images(text: str) -> list[str]:
-    return [
-        line.strip()
-        for line in text.splitlines()
-        if re.match(r"^\s*!\[[^\]]*\]\([^)]+\)\s*$", line)
-    ]
+    images: list[str] = []
+    for line in text.splitlines():
+        match = re.match(r"^\s*(?:[-*]\s+)?(!\[[^\]]*\]\([^)]+\))\s*$", line)
+        if match:
+            images.append(match.group(1))
+    return images
 
 
 def extract_tables(text: str) -> list[str]:

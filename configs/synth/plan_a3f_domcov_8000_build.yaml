@@ -1,0 +1,104 @@
+# @package _global_
+# Stage B: PlanA3f_DomCov_8000 Hydra dataset builder (pure sim-to-real — ZERO real-scene FP mining!).
+# Domain coverage additions vs PlanA3f_8000:
+#   1. Programmatic dark wire-mesh/fence occlusion in Layer 3 (identical prob for pos & neg).
+#   2. Dark neutral gray_off side-plate gain (strictly zero-mean B-R=0) + stronger neutral sheen range.
+#   3. Overexposed cyan-white blue LED tail (lifts G & R slightly on saturated blue LEDs, matching szu_blue no4).
+#   4. 50% nominal / 50% tail split; 8,000 fresh Blender renders (off_prob=0.35 in launcher).
+defaults:
+  - /visibility/first_principles@visibility
+  - _self_
+
+visibility:
+  color:
+    max_z_col_gray_rel: 5.5
+
+build:
+  src_exp_root: tmp/zs_3d_eval_plan_a3f_domcov_8000
+  src_val_dir: tmp/zs_3d_eval_plan_a3f_8000/ds_plan_a3f_8000
+  out_root: tmp/zs_3d_eval_plan_a3f_domcov_8000
+  ds_name: ds_plan_a3f_domcov_8000
+  img_prefix: a3fdom_
+  seed: 2027
+  max_frames: 0              # 0 = build all 8,000 positive frames
+  preview_only: false
+  preview_limit: 120
+  cross_pass_occ_max: 0.20
+  neg_rmuc_dir: tmp/rmuc_neg_pool/images_train
+  neg_rmuc_n: 800
+  neg_coco_dir: tmp/neg_ext_coco/images_train
+  neg_coco_n: 800
+  neg_proc_n: 400
+  workers: 16
+
+fusion:
+  nominal_prob: 0.50
+  midtone_target_lo: 58.0
+  midtone_target_hi: 215.0
+  midtone_scale_lo: 0.85
+  midtone_scale_hi: 1.95
+  wb_soft_scale_lit: 0.0
+  wb_soft_scale_off: 0.0
+  # gray_off: unbiased neutral + dark steep-yaw coverage + wide bright neutral sheen
+  off_neutralize_prob: 1.0
+  off_desat_nom: [0.92, 1.00]
+  off_desat_tail: [0.80, 1.00]
+  off_sym_tint_nom: 0.08
+  off_sym_tint_tail: 0.16
+  off_dark_gain_prob: 0.25
+  off_dark_gain_range: [0.28, 0.65]
+  off_bar_sheen_prob: 0.80
+  off_bar_sheen_range: [0.05, 1.45]
+  off_bar_sheen_tail_range: [0.40, 2.60]
+  # Lit LEDs: natural bloom + cyan-white overexposed blue tail
+  bloom_white_nom: [45.0, 145.0]
+  bloom_white_tail: [95.0, 240.0]
+  blue_cyan_tail_prob: 0.35
+  blue_cyan_g_range: [0.68, 0.96]
+  blue_cyan_r_range: [0.14, 0.52]
+  core_tint_boost_range: [0.0, 0.0]
+  lit_bar_chroma_clean_range: [0.0, 0.0]
+  bloom_gain_nom: [0.75, 1.45]
+  bloom_gain_tail: [1.10, 2.35]
+  bloom_dilate_prob: 0.50
+  ca_max_px: 0.85
+  psf_sharp_prob: 0.55
+  psf_mild_prob: 0.30
+  psf_sharp_range: [0.15, 0.50]
+  psf_mild_range: [0.50, 0.85]
+  psf_mod_range: [0.85, 1.20]
+  ao_strength_range: [0.10, 0.26]
+  edge_spill_alpha: 0.30
+
+camera_isp:
+  nominal_prob: 0.50
+  dist_prob: 0.45
+  k1_range: [-0.18, 0.08]
+  k2_range: [-0.04, 0.04]
+  defocus_prob: 0.20
+  defocus_sigma_range: [0.25, 0.65]
+  # Symmetric programmatic wire-mesh/fence occlusion (applied identically to pos & neg)
+  mesh_occ_prob: 0.14
+  mesh_occ_alpha_range: [0.35, 0.78]
+  mesh_occ_pitch_range: [18, 38]
+  mesh_occ_thick_range: [1, 2]
+  mesh_occ_partial_prob: 0.50
+  nom_exp_range: [0.65, 1.15]
+  tail_exp_min: 0.08
+  tail_exp_max: 1.25
+  led_protect_gain: 0.90
+  led_shoulder_prob: 0.45
+  led_shoulder_range: [1.05, 1.28]
+  nom_awb_jitter: 0.05
+  tail_awb_jitter: 0.12
+  nom_black_level: [0.0, 6.0]
+  tail_black_level: [0.0, 14.0]
+  nom_read_noise: [0.3, 1.2]
+  tail_read_noise: [0.6, 2.2]
+  shot_noise_k: 0.18
+  chroma_noise_ratio: 0.25
+  jpeg_q_range: [78, 96]
+
+viz:
+  cell_px: 176
+  n_cols: 3

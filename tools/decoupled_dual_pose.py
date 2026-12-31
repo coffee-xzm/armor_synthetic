@@ -493,7 +493,7 @@ def _eval_pytorch_model(model: nn.Module, ds_dir: Path, neg_dirs: dict[str, Path
     return stats
 
 
-@hydra.main(version_base=None, config_path="../configs", config_name="train/plan_a3f_decoupled")
+@hydra.main(version_base=None, config_path=str(ROOT / "configs"), config_name="train/plan_a3f_decoupled")
 def main(cfg: DictConfig) -> None:
     tc = cfg.train
     exp_root = Path(tc.exp_root)
